@@ -62,19 +62,6 @@ fn virtual_file(name: &str, size: u64, mode: u32) -> File {
     File::new(name, virtual_attrs(size, mode))
 }
 
-pub(super) fn attributes(metadata: &std::fs::Metadata) -> FileAttributes {
-    use std::os::unix::fs::MetadataExt;
-    FileAttributes {
-        size: Some(metadata.len()),
-        uid: Some(metadata.uid()),
-        gid: Some(metadata.gid()),
-        permissions: Some(metadata.mode()),
-        atime: Some(metadata.atime() as u32),
-        mtime: Some(metadata.mtime() as u32),
-        ..Default::default()
-    }
-}
-
 impl View {
     pub fn resolve(&self, path: &str) -> Result<Resolved<'_>> {
         let path = clean(path);
@@ -140,9 +127,7 @@ impl View {
                 }
                 let mut files: Vec<_> = store::list(bucket, &sub)?
                     .into_iter()
-                    .map(|entry| {
-                        File::new(entry.name.to_string_lossy(), attributes(&entry.metadata))
-                    })
+                    .map(|entry| File::new(entry.name.to_string_lossy(), (&entry.metadata).into()))
                     .collect();
                 if sub.is_empty() {
                     files.push(virtual_file(
@@ -175,7 +160,7 @@ impl View {
                     return Ok(virtual_attrs(0, 0o100200));
                 }
                 match store::stat(bucket, &sub) {
-                    Ok(metadata) => Ok(attributes(&metadata)),
+                    Ok(metadata) => Ok((&metadata).into()),
                     Err(_) if sub.is_empty() => Ok(virtual_attrs(0, 0o40555)),
                     Err(error) => Err(error),
                 }

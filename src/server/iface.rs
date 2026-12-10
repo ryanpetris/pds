@@ -22,7 +22,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use super::Server;
 use crate::{
     Result,
-    config::{EndpointSpec, service_port, split_host_port},
+    config::{EndpointSpec, tcp_host_port},
 };
 
 type AddressSource = Arc<dyn Fn() -> Result<Vec<String>> + Send + Sync>;
@@ -96,9 +96,7 @@ impl Group {
             if self.active.contains_key(&address) {
                 continue;
             }
-            let raw = address.clone();
-            let bind = tokio::task::spawn_blocking(move || bind_address(&raw)).await??;
-            let listener = listen_address(&bind)
+            let listener = listen_address(&address)
                 .await
                 .with_context(|| format!("listen {address}"))?;
             let local = listener.local_addr()?;
@@ -219,16 +217,6 @@ fn usable(ip: IpAddr, up: bool) -> bool {
         }
 }
 
-fn bind_address(address: &str) -> Result<String> {
-    let (host, port) = split_host_port(address)?;
-    let port = service_port(port)?;
-    Ok(if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    })
-}
-
 fn listen_wildcard(port: u16, ipv6: io::Result<TcpSocket>) -> io::Result<TcpListener> {
     let listener = ipv6.and_then(|socket| {
         setsockopt(&socket, Ipv6V6Only, &false)?;
@@ -259,20 +247,12 @@ fn listen_wildcard(port: u16, ipv6: io::Result<TcpSocket>) -> io::Result<TcpList
 }
 
 async fn listen_address(address: &str) -> io::Result<TcpListener> {
-    let wildcard_port = address
-        .strip_prefix(':')
-        .and_then(|port| port.parse().ok())
-        .or_else(|| {
-            address
-                .parse::<SocketAddr>()
-                .ok()
-                .filter(|addr| addr.ip().to_canonical().is_unspecified())
-                .map(|addr| addr.port())
-        });
-    if let Some(port) = wildcard_port {
+    if let Some(port) = address.strip_prefix(':').and_then(|port| port.parse().ok()) {
         listen_wildcard(port, TcpSocket::new_v6())
     } else {
-        TcpListener::bind(address).await
+        let target = tcp_host_port(address)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        TcpListener::bind(target).await
     }
 }
 
@@ -329,13 +309,9 @@ mod tests {
         connect_listener(&listener, "127.0.0.1".parse().unwrap()).await;
         connect_listener(&listener, "::1".parse().unwrap()).await;
 
-        for address in [":0", "0.0.0.0:0", "[::]:0", "[::ffff:0.0.0.0]:0"] {
-            let listener = listen_address(&bind_address(address).unwrap())
-                .await
-                .unwrap();
-            connect_listener(&listener, "127.0.0.1".parse().unwrap()).await;
-            connect_listener(&listener, "::1".parse().unwrap()).await;
-        }
+        let listener = listen_address(":0").await.unwrap();
+        connect_listener(&listener, "127.0.0.1".parse().unwrap()).await;
+        connect_listener(&listener, "::1".parse().unwrap()).await;
     }
 
     #[tokio::test]
@@ -386,6 +362,42 @@ mod tests {
             assert_eq!(listener.local_addr().unwrap().ip(), host);
             connect_listener(&listener, host).await;
         }
+    }
+
+    #[tokio::test]
+    async fn explicit_addresses_resolve_named_and_numeric_ipv6_scopes() {
+        let scope = nix::net::if_::if_nametoindex("lo").unwrap();
+        let expected = SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            2222,
+            0,
+            scope,
+        ));
+        for zone in ["lo".to_owned(), scope.to_string()] {
+            let address = format!("[fe80::1%{zone}]:2222");
+            let target = tcp_host_port(&address).unwrap();
+            assert!(
+                tokio::net::lookup_host(target)
+                    .await
+                    .unwrap()
+                    .any(|addr| addr == expected)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_unspecified_addresses_use_native_binding() {
+        let ipv4 = listen_address("0.0.0.0:0").await.unwrap();
+        assert_eq!(ipv4.local_addr().unwrap().ip(), IpAddr::from([0; 4]));
+        connect_listener(&ipv4, IpAddr::from([127, 0, 0, 1])).await;
+
+        let native = TcpListener::bind("[::]:0").await.unwrap();
+        let ipv6 = listen_address("[::]:0").await.unwrap();
+        assert_eq!(ipv6.local_addr().unwrap().ip(), IpAddr::from([0u16; 8]));
+        assert_eq!(
+            nix::sys::socket::getsockopt(&ipv6, Ipv6V6Only).unwrap(),
+            nix::sys::socket::getsockopt(&native, Ipv6V6Only).unwrap(),
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -550,13 +562,5 @@ mod tests {
         assert!(error.to_string().contains("listen"));
         assert!(stop.is_cancelled());
         assert!(TcpListener::bind(address).await.is_ok());
-    }
-
-    #[test]
-    fn bind_service_names_and_wildcards() {
-        assert_eq!(bind_address(":ssh").unwrap(), ":22");
-        assert_eq!(bind_address("[::1]:http").unwrap(), "[::1]:80");
-        assert_eq!(bind_address("localhost:+123").unwrap(), "localhost:123");
-        assert_eq!(service_port("-").unwrap(), 0);
     }
 }

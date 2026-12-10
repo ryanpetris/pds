@@ -84,7 +84,6 @@ impl Server {
             keys: vec![host_key],
             methods,
             auth_rejection_time: Duration::ZERO,
-            max_auth_attempts: 6,
             inactivity_timeout: None,
             ..Default::default()
         };

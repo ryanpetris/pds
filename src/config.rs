@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -39,6 +39,31 @@ pub struct ClientEndpoint {
     pub host: String,
     pub ssh_port: i64,
     pub http_port: i64,
+}
+
+impl ClientEndpoint {
+    pub(crate) fn matches_ssh_override(&self, override_: &str) -> bool {
+        let Ok((host, port)) = split_host_port(override_) else {
+            return false;
+        };
+        let Some(port) = decimal_port(port).filter(|&port| port != 0) else {
+            return false;
+        };
+        if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return false;
+        }
+        if override_.starts_with('[') {
+            let (address, zone) = host
+                .split_once('%')
+                .map_or((host, None), |(address, zone)| (address, Some(zone)));
+            if address.parse::<Ipv6Addr>().is_err() || zone == Some("") {
+                return false;
+            }
+        } else if host.contains(['%', '/', '\\', '@', '?', '#']) {
+            return false;
+        }
+        normalized_ssh_endpoint(host, i64::from(port)) == normalized_client_ssh_endpoint(self)
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -100,6 +125,10 @@ pub fn normalized_client_ssh_endpoint(endpoint: &ClientEndpoint) -> String {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
+    normalized_ssh_endpoint(host, endpoint.ssh_port)
+}
+
+fn normalized_ssh_endpoint(host: &str, port: i64) -> String {
     let (address, zone) = host
         .split_once('%')
         .map_or((host, None), |(ip, zone)| (ip, Some(zone)));
@@ -113,9 +142,9 @@ pub fn normalized_client_ssh_endpoint(endpoint: &ClientEndpoint) -> String {
         _ => host.to_lowercase(),
     };
     if host.contains(':') {
-        format!("[{host}]:{}", endpoint.ssh_port)
+        format!("[{host}]:{port}")
     } else {
-        format!("{host}:{}", endpoint.ssh_port)
+        format!("{host}:{port}")
     }
 }
 
@@ -203,6 +232,12 @@ pub fn split_host_port(value: &str) -> Result<(&str, &str)> {
     Ok((host, port))
 }
 
+pub(crate) fn tcp_host_port(address: &str) -> Result<(&str, u16)> {
+    let (host, port) = split_host_port(address)?;
+    ensure!(!host.is_empty(), "missing host in address");
+    Ok((host, port.parse().context("invalid port in address")?))
+}
+
 pub fn parse_endpoint(value: &str) -> Result<EndpointSpec> {
     if let Some(rest) = value.strip_prefix("iface:") {
         let (name, port) =
@@ -215,56 +250,35 @@ pub fn parse_endpoint(value: &str) -> Result<EndpointSpec> {
             !name.contains(['/', '%', '[', ']']),
             "interface listen {value:?}: invalid interface name {name:?}"
         );
-        let port = service_port(port)
+        let port = decimal_port(port)
             .with_context(|| format!("interface listen {value:?}: invalid port {port:?}"))?;
         Ok(EndpointSpec::Interface {
             name: name.into(),
             port,
         })
     } else {
-        let (_, port) = split_host_port(value).with_context(|| format!("listen {value:?}"))?;
-        ensure!(!port.is_empty(), "listen {value:?}: missing port");
-        Ok(EndpointSpec::Static { addr: value.into() })
+        let (host, port) = split_host_port(value).with_context(|| format!("listen {value:?}"))?;
+        ensure!(
+            !value.starts_with('[') || !host.is_empty(),
+            "listen {value:?}: missing host in brackets"
+        );
+        let port = decimal_port(port)
+            .with_context(|| format!("listen {value:?}: invalid port {port:?}"))?;
+        let addr = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        Ok(EndpointSpec::Static { addr })
     }
 }
 
-pub(crate) fn service_port(port: &str) -> Result<u16> {
-    if matches!(port, "" | "+" | "-") {
-        return Ok(0);
+fn decimal_port(port: &str) -> Option<u16> {
+    if port.bytes().all(|byte| byte.is_ascii_digit()) {
+        port.parse().ok()
+    } else {
+        None
     }
-    if let Ok(port) = port.parse::<u16>() {
-        return Ok(port);
-    }
-    let port = port.to_ascii_lowercase();
-    if let Ok(services) = fs::read_to_string("/etc/services") {
-        for line in services.lines() {
-            let mut fields = line.split('#').next().unwrap_or("").split_whitespace();
-            if let (Some(name), Some(value)) = (fields.next(), fields.next())
-                && let Some(number) = value.strip_suffix("/tcp")
-                && (name.eq_ignore_ascii_case(&port)
-                    || fields.any(|alias| alias.eq_ignore_ascii_case(&port)))
-            {
-                return Ok(number.parse()?);
-            }
-        }
-    }
-    Ok(match port.as_str() {
-        "ftp" => 21,
-        "ftps" => 990,
-        "gopher" => 70,
-        "http" => 80,
-        "https" => 443,
-        "imap2" => 143,
-        "imap3" => 220,
-        "imaps" => 993,
-        "pop3" => 110,
-        "pop3s" => 995,
-        "smtp" => 25,
-        "submissions" => 465,
-        "ssh" => 22,
-        "telnet" => 23,
-        _ => bail!("unknown TCP service {port:?}"),
-    })
 }
 
 impl Server {
@@ -361,30 +375,15 @@ pub fn valid_extension(extension: &str) -> bool {
 }
 
 pub fn expand_user(path: impl AsRef<Path>) -> Result<PathBuf> {
-    let path = path.as_ref();
-    if path == Path::new("~") || path.starts_with("~/") {
-        let home = env::var_os("HOME")
-            .filter(|v| !v.is_empty())
+    expand_user_at(path.as_ref(), env::var_os("HOME").as_deref().map(Path::new))
+}
+
+fn expand_user_at(path: &Path, home: Option<&Path>) -> Result<PathBuf> {
+    if let Ok(rest) = path.strip_prefix("~") {
+        let home = home
+            .filter(|home| !home.as_os_str().is_empty())
             .context("HOME is not defined")?;
-        let joined = PathBuf::from(home).join(path.strip_prefix("~")?);
-        let mut clean = PathBuf::new();
-        for component in joined.components() {
-            match component {
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    if clean.file_name().is_some_and(|name| name != "..") {
-                        clean.pop();
-                    } else if !clean.has_root() {
-                        clean.push("..");
-                    }
-                }
-                component => clean.push(component.as_os_str()),
-            }
-        }
-        if clean.as_os_str().is_empty() {
-            clean.push(".");
-        }
-        Ok(clean)
+        Ok(home.join(rest))
     } else {
         Ok(path.into())
     }
@@ -733,6 +732,57 @@ mod tests {
     }
 
     #[test]
+    fn ssh_override_uses_configured_endpoint_identity() {
+        for (host, override_) in [
+            ("Host.Example", "host.example:00022"),
+            (" 127.0.0.1 ", "127.0.0.1:22"),
+            ("[0:0:0:0:0:0:0:1]", "[::1]:22"),
+            ("fe80::1%LAN", "[FE80:0:0:0:0:0:0:1%LAN]:00022"),
+        ] {
+            let endpoint = ClientEndpoint {
+                host: host.into(),
+                ssh_port: 22,
+                http_port: 80,
+            };
+            assert!(
+                endpoint.matches_ssh_override(override_),
+                "{host} {override_}"
+            );
+        }
+        let endpoint = &client().endpoints[0];
+        for override_ in [
+            "",
+            ":22",
+            "host.example:",
+            "host.example:0",
+            "host.example:+22",
+            "host.example:-22",
+            "host.example:ssh",
+            "host.example:65536",
+            "host.example:23",
+            " host.example:22",
+            "host.example :22",
+            "[host.example]:22",
+            "ssh://host.example:22",
+        ] {
+            assert!(!endpoint.matches_ssh_override(override_), "{override_}");
+        }
+        let endpoint = ClientEndpoint {
+            host: "fe80::1%LAN".into(),
+            ssh_port: 22,
+            http_port: 80,
+        };
+        for override_ in [
+            "[fe80::1%lan]:22",
+            "[fe80::1%]:22",
+            "[fe80::1]:22",
+            "fe80::1%LAN:22",
+        ] {
+            assert!(!endpoint.matches_ssh_override(override_), "{override_}");
+        }
+    }
+
+    #[test]
     fn dial_timeout_must_be_a_positive_duration_string() {
         for (value, millis) in [
             ("'10s'", 10_000),
@@ -817,24 +867,23 @@ mod tests {
 
     #[test]
     fn listen_endpoints_and_accessors() {
-        for value in [
-            ":2222",
-            "127.0.0.1:2222",
-            "[::1]:2222",
-            "myhost.example:2222",
-            ":unresolved",
-            ":70000",
+        for (value, addr) in [
+            (":0000", ":0"),
+            ("127.0.0.1:02222", "127.0.0.1:2222"),
+            ("[::1]:2222", "[::1]:2222"),
+            ("[fe80::1%eth0]:002222", "[fe80::1%eth0]:2222"),
+            ("myhost.example:65535", "myhost.example:65535"),
         ] {
             assert_eq!(
                 parse_endpoint(value).unwrap(),
-                EndpointSpec::Static { addr: value.into() }
+                EndpointSpec::Static { addr: addr.into() }
             );
         }
         for (value, name, port) in [
             ("iface:eth0:2222", "eth0", 2222),
             ("iface:tailscale0:443", "tailscale0", 443),
-            ("iface:eth0:0", "eth0", 0),
-            ("iface:eth0:HTTP", "eth0", 80),
+            ("iface:eth0:0000", "eth0", 0),
+            ("iface:eth0:65535", "eth0", 65535),
         ] {
             let spec = parse_endpoint(value).unwrap();
             assert!(!spec.is_static());
@@ -848,20 +897,34 @@ mod tests {
         }
         for value in [
             "2222",
-            ":",
             "iface:eth0",
             "iface::2222",
             "iface:",
             "iface:e:t:h0:22",
             "iface:a/b:22",
-            "iface:eth0:65536",
-            "iface:eth0:-1",
-            "iface:eth0:unknown-service",
             "[::1:22",
+            "[]:22",
             "::1:22",
             "host:[22]",
         ] {
             assert!(parse_endpoint(value).is_err(), "{value}");
+        }
+        for host in ["", "localhost", "[::1]", "iface:eth0"] {
+            for port in [
+                "",
+                "+",
+                "-",
+                "+22",
+                "-22",
+                " 22",
+                "22 ",
+                "ssh",
+                "65536",
+                "\u{ff12}2",
+            ] {
+                let value = format!("{host}:{port}");
+                assert!(parse_endpoint(&value).is_err(), "{value}");
+            }
         }
         let mut cfg = server();
         assert!(cfg.ssh_endpoint().unwrap().is_static());
@@ -918,6 +981,23 @@ mod tests {
         assert_eq!(
             expand_user("~/buckets/data").unwrap(),
             home.join("buckets/data")
+        );
+    }
+
+    #[test]
+    fn home_expansion_keeps_symlink_parent_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let target = dir.path().join("target");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir_all(target.join("nested")).unwrap();
+        std::os::unix::fs::symlink(target.join("nested"), home.join("link")).unwrap();
+
+        let expanded = expand_user_at(Path::new("~/link/.."), Some(&home)).unwrap();
+        assert_eq!(expanded, home.join("link/.."));
+        assert_eq!(
+            expanded.canonicalize().unwrap(),
+            target.canonicalize().unwrap()
         );
     }
 

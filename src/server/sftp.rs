@@ -242,7 +242,7 @@ impl Handler for Sftp {
         self.blocking(move |s| {
             let opened = s.handles.get(&handle).ok_or_else(fs::invalid)?;
             let attrs = match opened {
-                Opened::File(file) => fs::attributes(&file.metadata()?),
+                Opened::File(file) => (&file.metadata()?).into(),
                 Opened::Meta(bytes) => fs::virtual_attrs(bytes.len() as u64, 0o100444),
                 Opened::Directory { attrs, .. } => attrs.clone(),
                 Opened::Upload(pusher) => fs::virtual_attrs(pusher.size(), 0o100200),

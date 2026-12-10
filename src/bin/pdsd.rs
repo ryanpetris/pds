@@ -1,4 +1,3 @@
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
@@ -17,7 +16,7 @@ use pds::{Result, config, keys};
 struct Cli {
     /// Extra config file merged at highest precedence
     #[arg(long, value_name = "FILE")]
-    config: Option<OsString>,
+    config: Option<PathBuf>,
     /// Directory holding id_* host keys
     #[arg(long, value_name = "DIR", default_value_os_t = keys::default_ssh_dir())]
     ssh_dir: PathBuf,
@@ -44,10 +43,7 @@ fn main() {
     };
     let result = match cli.command {
         Some(Command::Completion(completion)) => write_completion(completion),
-        None => {
-            let config = cli.config.filter(|path| !path.is_empty());
-            serve(config.as_deref().map(Path::new), &cli.ssh_dir)
-        }
+        None => serve(cli.config.as_deref(), &cli.ssh_dir),
     };
     if let Err(error) = result {
         eprintln!("pdsd: {error:#}");
@@ -88,4 +84,50 @@ fn serve(config: Option<&Path>, ssh_dir: &Path) -> Result<()> {
     eprintln!("pdsd: loaded {} host key(s)", signers.len());
     let server = Server::new(cfg, signers)?;
     tokio::runtime::Runtime::new()?.block_on(server.listen_and_serve())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> std::result::Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("pdsd").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn config_forms() {
+        assert_eq!(parse(&[]).unwrap().config, None);
+        for args in [
+            &["--config", "f"][..],
+            &["--config=f"],
+            &["--config", "e", "--config", "f"],
+        ] {
+            assert_eq!(
+                parse(args).unwrap().config,
+                Some(PathBuf::from("f")),
+                "{args:?}"
+            );
+        }
+        for args in [
+            &["--config", ""][..],
+            &["--config="],
+            &["--config", "", "--config", "f"],
+        ] {
+            assert_eq!(
+                parse(args).err().map(|e| e.kind()),
+                Some(ErrorKind::InvalidValue),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn completion_rejects_no_descriptions() {
+        assert_eq!(
+            parse(&["completion", "zsh", "--no-descriptions"])
+                .err()
+                .map(|e| e.kind()),
+            Some(ErrorKind::UnknownArgument)
+        );
+    }
 }

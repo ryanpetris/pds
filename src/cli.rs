@@ -28,7 +28,7 @@ const SHELLS: Shells<'static> = Shells(&[&Bash, &Zsh, &Fish, &Powershell]);
 struct Cli {
     /// Config file, merged at highest precedence
     #[arg(short, long, global = true, value_name = "FILE")]
-    config: Option<OsString>,
+    config: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -41,7 +41,7 @@ enum Command {
         path: String,
         /// Write to FILE instead of stdout
         #[arg(short, long, value_name = "FILE", value_hint = ValueHint::FilePath)]
-        output: Option<OsString>,
+        output: Option<PathBuf>,
     },
     /// List a directory (default: root)
     Ls {
@@ -97,8 +97,6 @@ enum Command {
 #[derive(Args)]
 pub struct Completion {
     pub shell: Option<Shell>,
-    #[arg(long, hide = true)]
-    pub no_descriptions: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -130,7 +128,7 @@ pub fn run() -> i32 {
         let _ = Cli::command().write_help(&mut io::stderr());
         return 2;
     };
-    match execute(command, nonempty(cli.config.as_ref())).and_then(|code| {
+    match execute(command, cli.config.as_deref()).and_then(|code| {
         Stdout.flush()?;
         Ok(code)
     }) {
@@ -142,20 +140,15 @@ pub fn run() -> i32 {
     }
 }
 
-/// An empty path means none was given.
-fn nonempty(path: Option<&OsString>) -> Option<&Path> {
-    path.filter(|path| !path.is_empty()).map(Path::new)
-}
-
 fn execute(command: Command, config: Option<&Path>) -> Result<i32> {
     match command {
         Command::Pull { path, output } => with_client(config, |client| {
-            match nonempty(output.as_ref()) {
+            match output {
                 // The file is created before the remote open, so a failed pull
                 // leaves it empty.
                 Some(output) => client.pull(
                     &path,
-                    &mut File::create(output)
+                    &mut File::create(&output)
                         .with_context(|| format!("create {}", output.display()))?,
                 ),
                 None => client.pull(&path, &mut Stdout),
@@ -199,12 +192,12 @@ fn execute(command: Command, config: Option<&Path>) -> Result<i32> {
                 writeln!(Stdout, "{endpoint}")?;
             }
         }
-        Command::Completion(Completion { shell: None, .. }) => {
+        Command::Completion(Completion { shell: None }) => {
             write_completion_help(Cli::command(), &mut Stdout)?
         }
-        Command::Completion(Completion {
-            shell: Some(shell), ..
-        }) => write_registration(shell, &mut Stdout)?,
+        Command::Completion(Completion { shell: Some(shell) }) => {
+            write_registration(shell, &mut Stdout)?
+        }
     }
     Ok(0)
 }
@@ -290,8 +283,10 @@ fn remote(
         if !wanted(&typed) {
             return None;
         }
-        let cfg =
-            config::load_client_unvalidated(nonempty(typed.get_one::<OsString>("config"))).ok()?;
+        let cfg = config::load_client_unvalidated(
+            typed.get_one::<PathBuf>("config").map(PathBuf::as_path),
+        )
+        .ok()?;
         let client = Client::dial(&cfg).ok()?;
         let words = complete(&|path| client.read_dir(path), word);
         let _ = client.close();
@@ -379,7 +374,7 @@ mod tests {
         Cli::try_parse_from(std::iter::once("pds").chain(args.iter().copied()))
     }
 
-    fn exec_argv(args: &[&str]) -> (Option<OsString>, Vec<OsString>) {
+    fn exec_argv(args: &[&str]) -> (Option<PathBuf>, Vec<OsString>) {
         let cli = parse(args).unwrap();
         match cli.command {
             Some(Command::Exec { argv }) => (cli.config, argv),
@@ -393,9 +388,10 @@ mod tests {
 
     #[test]
     fn exec_passes_arguments_through() {
-        let (config, argv) = exec_argv(&["exec", "s.sh", "--config", "z", "-h", "--", "-", ""]);
+        let args = ["s.sh", "--config", "", "--config=", "-h", "--", "-", ""];
+        let (config, argv) = exec_argv(&[&["exec"][..], &args].concat());
         assert_eq!(config, None);
-        assert_eq!(argv, os(&["s.sh", "--config", "z", "-h", "--", "-", ""]));
+        assert_eq!(argv, os(&args));
 
         assert_eq!(exec_argv(&["exec", "-h"]).1, os(&["-h"]));
         assert_eq!(
@@ -411,7 +407,7 @@ mod tests {
             &["exec", "-c", "f", "s.sh", "a"],
         ] {
             let (config, argv) = exec_argv(args);
-            assert_eq!(config, Some(OsString::from("f")), "{args:?}");
+            assert_eq!(config, Some(PathBuf::from("f")), "{args:?}");
             assert_eq!(argv, os(&["s.sh", "a"]), "{args:?}");
         }
     }
@@ -427,19 +423,76 @@ mod tests {
         ] {
             assert_eq!(
                 parse(args).unwrap().config,
-                Some(OsString::from("f")),
+                Some(PathBuf::from("f")),
                 "{args:?}"
             );
         }
         assert_eq!(
-            nonempty(parse(&["--config", "", "ls"]).unwrap().config.as_ref()),
-            None
-        );
-        assert_eq!(
-            parse(&["--config", "", "-c", "f", "ls"]).unwrap().config,
+            parse(&["--config", "e", "-c", "f", "ls"]).unwrap().config,
             Some("f".into())
         );
+        assert_eq!(parse(&["ls"]).unwrap().config, None);
         assert!(parse(&["endpoint", "--http", "--http"]).is_ok());
+    }
+
+    #[test]
+    fn output_forms() {
+        let output = |args: &[&str]| match parse(args).unwrap().command {
+            Some(Command::Pull { output, .. }) => output,
+            _ => panic!("{args:?} did not parse as pull"),
+        };
+        for args in [
+            &["pull", "x", "-o", "f"][..],
+            &["pull", "x", "-of"],
+            &["pull", "x", "--output=f"],
+            &["pull", "-o", "e", "x", "--output", "f"],
+        ] {
+            assert_eq!(output(args), Some(PathBuf::from("f")), "{args:?}");
+        }
+        assert_eq!(output(&["pull", "x"]), None);
+    }
+
+    #[test]
+    fn empty_paths_rejected() {
+        for args in [
+            &["--config", "", "ls"][..],
+            &["--config=", "ls"],
+            &["-c", "", "ls"],
+            &["ls", "--config="],
+            &["-c", "", "exec", "s.sh"],
+            &["--config", "", "-c", "f", "ls"],
+            &["pull", "x", "-o", ""],
+            &["pull", "x", "--output", ""],
+            &["pull", "x", "--output="],
+        ] {
+            assert_eq!(
+                parse(args).err().map(|e| e.kind()),
+                Some(ErrorKind::InvalidValue),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_utf8_paths() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let path = OsString::from_vec(b"f\xff".to_vec());
+        let cli = Cli::try_parse_from([
+            "pds".into(),
+            "-c".into(),
+            path.clone(),
+            "pull".into(),
+            "x".into(),
+            "-o".into(),
+            path.clone(),
+        ])
+        .unwrap();
+        assert_eq!(cli.config, Some(PathBuf::from(&path)));
+        match cli.command {
+            Some(Command::Pull { output, .. }) => assert_eq!(output, Some(PathBuf::from(&path))),
+            _ => panic!("pull did not parse"),
+        }
     }
 
     #[test]
@@ -486,6 +539,7 @@ mod tests {
             &["ls", "--nope"],
             &["endpoint", "--ssh", "--http"],
             &["completion", "elvish"],
+            &["completion", "zsh", "--no-descriptions"],
         ] {
             let kind = parse(args).err().map(|e| e.kind());
             assert!(
@@ -495,10 +549,9 @@ mod tests {
         }
         assert!(parse(&["endpoint", "--ssh"]).is_ok());
         match parse(&["completion"]).unwrap().command {
-            Some(Command::Completion(Completion { shell: None, .. })) => {}
+            Some(Command::Completion(Completion { shell: None })) => {}
             _ => panic!("completion did not parse"),
         }
-        assert!(parse(&["completion", "zsh", "--no-descriptions"]).is_ok());
     }
 
     #[test]
@@ -538,15 +591,15 @@ mod tests {
 
         let config = |line: &str| {
             typed_matches(words(line, None))
-                .and_then(|typed| typed.get_one::<OsString>("config").cloned())
+                .and_then(|typed| typed.get_one::<PathBuf>("config").cloned())
         };
-        assert_eq!(config("pds -- pds -c f ls x"), Some(OsString::from("f")));
+        assert_eq!(config("pds -- pds -c f ls x"), Some(PathBuf::from("f")));
         assert_eq!(
             config("pds -- pds --config=h pull x"),
-            Some(OsString::from("h"))
+            Some(PathBuf::from("h"))
         );
-        assert_eq!(config("pds -- pds ls -c g x"), Some(OsString::from("g")));
-        assert_eq!(config("pds -- pds -c f exec x"), Some(OsString::from("f")));
+        assert_eq!(config("pds -- pds ls -c g x"), Some(PathBuf::from("g")));
+        assert_eq!(config("pds -- pds -c f exec x"), Some(PathBuf::from("f")));
         assert_eq!(config("pds -- pds ls x"), None);
 
         let typed_argv = |line: &str| {

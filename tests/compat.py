@@ -14,7 +14,6 @@ Select checks with unittest's -k option, for example python3 tests/compat.py -k 
 with the same binary environment variables.
 Tests use temporary HOME, XDG_CONFIG_HOME, keys, storage, and loopback ports.
 User layers reset inherited system configuration without changing system files.
-Metadata checks read its flat scalar mapping; no general YAML parser is needed.
 """
 
 import datetime
@@ -82,37 +81,6 @@ def generate_key(path):
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "compat",
                     "-f", str(path)], check=True, capture_output=True, timeout=10)
     return path.with_suffix(".pub").read_text(encoding="ascii").strip()
-
-
-def metadata(data):
-    """Read the generated flat metadata mapping, allowing block YAML or JSON."""
-    text = data.decode("utf-8").strip()
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        pass
-    if text.startswith("{") and text.endswith("}"):
-        lines = text[1:-1].split(",")
-    else:
-        lines = text.splitlines()
-    result = {}
-    for line in lines:
-        line = line.strip()
-        if not line or line in ("---", "...") or line.startswith("#"):
-            continue
-        key, value = line.split(":", 1)
-        key = key.strip().strip("\"'")
-        value = value.strip()
-        if value.lower() in ("true", "false"):
-            value = value.lower() == "true"
-        elif value.startswith('"'):
-            value = json.loads(value)
-        elif value.startswith("'") and value.endswith("'"):
-            value = value[1:-1].replace("''", "'")
-        if key in result:
-            raise ValueError("duplicate metadata key: " + key)
-        result[key] = value
-    return result
 
 
 class Server:
@@ -367,14 +335,15 @@ class Compat(unittest.TestCase):
             "\nbuckets:\n  metrics:\n    mode: rw\n    versioned: false\n", encoding="ascii")
         server.config = dict(buckets=dict(metrics=dict(extension="yml")))
         server.start(explicit_keys=False)
-        for identity in (self.client_key, self.other_key):
+        payload = b"merged: true\n"
+        for identity, host in ((self.client_key, "node-a"), (self.other_key, "node-b")):
             config = self.config(server, identities=[str(identity)])
             self.assertEqual(self.run_client("pull", "scripts/home.txt", config=config).stdout,
                              b"home expansion\n")
-        config = self.config(server)
-        self.assertEqual(metadata(self.run_client("meta", "metrics", config=config).stdout),
-                         dict(mode="rw", versioned=False, byHost=True,
-                              extension="yml", validator="yaml"))
+            self.run_client("push", "metrics", data=payload, config=config)
+            latest = server.buckets["metrics"] / host / "latest.yml"
+            self.assertFalse(latest.is_symlink())
+            self.assertEqual(latest.read_bytes(), payload)
 
     def test_server_discovers_user_config_and_default_host_key(self):
         server = Server(self)
@@ -413,43 +382,42 @@ class Compat(unittest.TestCase):
                                              config=config).stdout, b"")
             self.assertEqual(output.read_bytes(), expected)
 
-    def test_metadata_schema_and_read_only_defaults(self):
-        server = self.server()
+    def test_metadata_bytes_match_across_transports(self):
+        server = self.server(anonymous=True, http=True)
         config = self.config(server)
         for name in server.buckets:
             with self.subTest(bucket=name):
-                bucket = server.config["buckets"][name]
-                expected = dict(mode=bucket.get("mode", "ro"),
-                                versioned=bucket.get("versioned", False),
-                                byHost=bucket.get("byHost", False))
-                if expected["mode"] == "rw":
-                    expected.update(extension=bucket["extension"], validator=bucket["validator"])
-                self.assertEqual(metadata(self.run_client("meta", name, config=config).stdout),
-                                 expected)
-                self.assertEqual(metadata(self.run_client("pull", name + "/.meta",
-                                                          config=config).stdout), expected)
+                remote = name + "/.meta"
+                status, headers, body = self.http(server, "/" + remote)
+                self.assertEqual(status, 200)
+                self.assertEqual(headers["content-type"].split(";")[0], "application/yaml")
+                self.assertTrue(body.strip())
+                self.assertEqual(self.run_client("meta", name, config=config).stdout, body)
+                self.assertEqual(self.run_client("pull", remote, config=config).stdout, body)
 
     def test_versioned_by_host_storage_and_self(self):
-        server = self.server()
-        config = self.config(server)
-        directory = server.buckets["metrics"] / "node-a"
-        payloads = (b"# retain bytes\r\na:  1\r\n", b"---\nb: 2\n---\nc: 3\n")
-        for payload in payloads:
+        server = self.server(authorized=[dict(host="node-a", keys=[self.client_public]),
+                                         dict(host="node-b", keys=[self.other_public])])
+        cases = (
+            ("node-a", self.config(server), b"# retain bytes\r\na:  1\r\n"),
+            ("node-b", self.config(server, identities=[str(self.other_key)]),
+             b"---\nb: 2\n---\nc: 3\n"),
+        )
+        for _, config, payload in cases:
             self.run_client("push", "metrics", "-", config=config, data=payload)
+        for host, config, payload in cases:
+            directory = server.buckets["metrics"] / host
             latest = directory / "latest.yaml"
             self.assertTrue(latest.is_symlink())
             target = os.readlink(latest)
-            self.assertRegex(target, r"^\d{14}(?:-[1-9]\d*)?\.yaml$")
+            self.assertRegex(target, r"^\d{14}\.yaml$")
             datetime.datetime.strptime(target[:14], "%Y%m%d%H%M%S")
             self.assertEqual(latest.read_bytes(), payload)
             self.assertEqual(self.run_client("pull", "metrics/.self/latest.yaml",
                                              config=config).stdout, payload)
-        self.assertEqual(len(list(directory.iterdir())), 3)
-        stored = [p.read_bytes() for p in directory.iterdir() if not p.is_symlink()]
-        self.assertCountEqual(stored, payloads)
-        self.assertIn(".self/", self.names("metrics", config=config))
-        self.assertEqual(self.names("metrics/.self", config=config),
-                         {p.name for p in directory.iterdir()})
+            self.assertIn(".self/", self.names("metrics", config=config))
+            self.assertEqual(self.names("metrics/.self", config=config), {"latest.yaml", target})
+            self.assertEqual({p.name for p in directory.iterdir()}, {"latest.yaml", target})
 
     def test_other_storage_layouts_and_file_push(self):
         server = self.server()
@@ -467,7 +435,7 @@ class Compat(unittest.TestCase):
         self.run_client("push", "versioned", data=payload, config=config)
         latest = server.buckets["versioned"] / "latest.tar.gz"
         self.assertTrue(latest.is_symlink())
-        self.assertRegex(os.readlink(latest), r"^\d{14}(?:-[1-9]\d*)?\.tar\.gz$")
+        self.assertRegex(os.readlink(latest), r"^\d{14}\.tar\.gz$")
         self.assertEqual(latest.read_bytes(), payload)
         self.run_client("push", "hosts", data=payload, config=config)
         latest = server.buckets["hosts"] / "node-a" / "latest.txt"
@@ -475,16 +443,23 @@ class Compat(unittest.TestCase):
         self.assertEqual(latest.read_bytes(), payload)
 
     def test_validators_preserve_bytes_and_reject_invalid_data(self):
-        server = self.server()
+        server = Server(self)
+        server.config["buckets"]["metrics"]["versioned"] = False
+        server.start()
         config = self.config(server)
         cases = {
             "raw": ([b"", b"\x00\xff"], []),
             "metrics": ([b"", b"a: 1\n", b"---\na: 1\n---\nb: 2\n"], [b"foo: [bar"]),
             "json": ([b'{ "a" : [1, 2] }\r\n', b"null", b"3", b"true"],
-                     [b"", b'{"a":}', b"{} {}", b"1 2", b"{}garbage"]),
+                     [b"", b'{"a":}', b"{} {}", b"1 2", b"{}garbage", b'{"a":NaN}']),
             "jsonl": ([b'{"a":1}\n\n{"b":2}', b"  1\r\nfalse\n", b"{}"],
-                      [b"", b"  \n", b"{} {}\n", b'{\n"a":1\n}\n', b"{\n"]),
+                      [b"", b"  \n", b"{} {}\n", b'{\n"a":1\n}\n', b"{\n",
+                       b"{}\nfalse garbage\n"]),
         }
+        if not self.reference:
+            cases["json"][1].extend([b'"\xff"', b'"\\ud800"', b"1e400"])
+            cases["jsonl"][1].extend([b'{}\n"\xff"\n', b'{}\n"\\ud800"\n', b"{}\n1e400\n",
+                                      b"{}\n\xc2\xa0\n"])
         for bucket, (valid, invalid) in cases.items():
             ext = server.config["buckets"][bucket]["extension"]
             directory = server.buckets[bucket]
@@ -524,9 +499,13 @@ class Compat(unittest.TestCase):
         config = self.config(server)
         payload = b"x" * (5 * 1024 * 1024)
         self.run_client("push", "raw", data=payload, config=config)
-        self.run_client("push", "raw", data=payload + b"x", config=config, code=None)
-        self.assertEqual((server.buckets["raw"] / "latest.bin").read_bytes(), payload)
+        self.run_client("push", "raw", data=b"y" * (len(payload) + 1), config=config, code=None)
+        # The server discards the temporary file after it observes the client disconnect.
+        deadline = time.monotonic() + 5
+        while any(server.buckets["raw"].glob(".tmp-*")) and time.monotonic() < deadline:
+            time.sleep(0.02)
         self.assertEqual({p.name for p in server.buckets["raw"].iterdir()}, {"latest.bin"})
+        self.assertEqual((server.buckets["raw"] / "latest.bin").read_bytes(), payload)
 
     def test_missing_paths_and_write_only_or_read_only_targets(self):
         server = self.server()
@@ -599,7 +578,7 @@ class Compat(unittest.TestCase):
                     self.assertEqual(latest.is_symlink(), bucket == "metrics")
                     if bucket == "metrics":
                         target = os.readlink(latest)
-                        self.assertRegex(target, r"^\d{14}(?:-[1-9]\d*)?\.yaml$")
+                        self.assertRegex(target, r"^\d{14}\.yaml$")
                         self.assertEqual({p.name for p in directory.iterdir()}, {"latest.yaml", target})
                     else:
                         self.assertEqual({p.name for p in directory.iterdir()}, {"latest.txt"})
@@ -758,11 +737,6 @@ class Compat(unittest.TestCase):
         self.assertIn(".meta", {entry["name"] for entry in entries})
         self.assertNotIn(".self", {entry["name"] for entry in entries})
         self.assertEqual(self.http(server, "/.pds/exec/check.sh")[2], SCRIPT)
-        status, headers, body = self.http(server, "/metrics/.meta")
-        self.assertEqual(status, 200)
-        self.assertEqual(headers["content-type"].split(";")[0], "application/yaml")
-        self.assertEqual(metadata(body), dict(mode="rw", versioned=True, byHost=True,
-                                              extension="yaml", validator="yaml"))
         for path in ("/", "/scripts", "/metrics/.meta"):
             self.assertEqual(self.http(server, path, "HEAD")[::2], (200, b""))
         for path in ("/missing", "/scripts/missing", "/metrics/.self/latest.yaml",

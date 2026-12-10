@@ -17,18 +17,22 @@ Two binaries:
 ### Buckets
 
 A bucket is a named storage area mapped to a filesystem path (a leading `~` expands
-to the home of the user `pdsd` runs as). `mode: ro` (default) is read-only;
-`mode: rw` also accepts pushes. Writable buckets have two independent flags:
+to the home of the user `pdsd` runs as, without lexical `..` cleanup). `mode: ro`
+(default) is read-only, and `mode: rw` also accepts pushes. Writable buckets have
+two independent flags:
 
-- **`versioned`** stores every push as `yyyyMMddHHmmss.<ext>` and repoints
-  `latest.<ext>` at it. **Nothing is ever pruned.** Non-versioned buckets overwrite a
-  single `latest.<ext>`.
+- **`versioned`** publishes each push once as `yyyyMMddHHmmss.<ext>` and repoints
+  `latest.<ext>` at it. If that name already exists in the destination directory (same
+  second, directory, and extension), the push fails and preserves previous data and
+  `latest.<ext>`. **Nothing is ever pruned.** Non-versioned buckets overwrite a single
+  `latest.<ext>`.
 - **`byHost`** files data under the connecting host's subdirectory,
-  `<path>/<host>/...`.
+  `<path>/<host>/...`, keeping each host's destination directory (and versioned
+  timestamps) separate.
 
 Writable buckets require an `extension` and a `validator` (`yaml` | `json` | `jsonl` |
-`none`),
-which runs server-side before the data is committed.
+`none`), which runs server-side before data is published; invalid pushes fail without
+publishing.
 
 New storage files use `0666` and directories use `0777`, filtered through the
 daemon's umask.
@@ -107,7 +111,8 @@ makes every bucket's contents publicly readable by anyone who can reach the port
 This is a deliberate, opt-in downgrade of the read-side guarantees. Writes and host
 identity remain SSH-only. For authenticated/encrypted HTTP, front it with a reverse proxy (TLS is out of
 scope). `pds endpoint --http` prints each configured `http://host:httpPort` URL in
-endpoint order.
+endpoint order, or only the matching endpoint's URL when `PDS_ENDPOINT` is set
+(matching equivalent IP spellings, requiring the same IPv6 zone).
 
 ## Configuration
 
@@ -141,7 +146,7 @@ endpoints:                       # attempted from first to last
   - host: pds-b.example.com
     sshPort: 2202
     httpPort: 8081
-dialTimeout: 10s                 # optional; total setup budget for each endpoint
+dialTimeout: 10s                 # optional, setup-only budget for each endpoint
 trustedKeys:                     # pinned server host keys; any match is accepted
   - ssh-ed25519 AAAA... node1    #   (list every node in a cluster + old keys for rotation)
   - ssh-ed25519 AAAA... node2
@@ -161,9 +166,14 @@ singular hard override and disables configured failover for that invocation.
 trusted for every endpoint. Replacing `endpoints` in a higher layer does not revoke keys
 from a lower layer; remove a retired or compromised key from the layer that introduced it.
 
-Failover applies only while establishing the session. Once connected, an operation error
-is returned to the caller. Operations, especially `push`, are never replayed on another
-node after an ambiguous disconnect.
+`dialTimeout` (default `10s`) bounds only endpoint setup (DNS, TCP, SSH handshake and
+auth, and SFTP startup). Once connected, each SFTP request uses the client library's
+default `10s` per-reply timeout rather than a total transfer timeout, and operation errors
+are returned to the caller. Failover applies only while establishing the session.
+Operations, especially `push`, are never replayed on another node after a failure or
+ambiguous disconnect. If an upload's SFTP `CLOSE` reply is lost or times out, the server
+may already have published the file. The client reports an unknown outcome, so check the
+destination before retrying.
 
 ### `pdsd` server: `pds/server/config.yaml`
 
@@ -193,7 +203,11 @@ buckets:
 
 `sshListen` and `httpListen` accept four forms: `":2222"` (all interfaces), an IP
 literal (`"127.0.0.1:2222"`, `"[::1]:2222"`), a hostname (`"host.example:2222"`),
-or `"iface:<name>:<port>"` to track a network interface. The first three are
+or `"iface:<name>:<port>"` to track a network interface. Ports must be numeric unsigned
+integers (`0`-`65535`), where an explicit `0` lets the OS assign an ephemeral port. A
+hostless `":port"` binds dual-stack across IPv4 and IPv6 (falling back to IPv4 if IPv6
+is unavailable), while an explicit IP literal (including `"0.0.0.0:2222"` and
+`"[::]:2222"`) uses its native address family directly. The first three forms are
 bound once and pdsd exits if the bind fails. The `iface:` form binds the named
 interface's current addresses and keeps them in sync as addresses come and go
 (e.g. a VPN like `tailscale0` coming up); link-local addresses are skipped. If the
@@ -217,11 +231,12 @@ pds [--config FILE] exec <name> [args...]
 pds [--config FILE] endpoint [--ssh|--http]  # print ordered SSH endpoints or configured HTTP URLs
 ```
 
-Options use conventional `--long` and `-x` forms. `pds` accepts `--config` or `-c`
-before or after the subcommand, such as `pds ls -c c.yaml` or
-`pds exec -c c.yaml collect`. Everything after the `exec` script name is passed to
-the script untouched, including `--config`, `-h`, and `--`. Use `pds help exec` for
-help with that command.
+Options use conventional `--long` and `-x` forms. Repeating an option keeps its last
+value (for both `pds` and `pdsd`), while passing an empty value to `--config` (`-c`)
+or `--output` (`-o`) is an error. `pds` accepts `--config` or `-c` before or after the
+subcommand, such as `pds ls -c c.yaml` or `pds exec -c c.yaml collect`. Everything
+after the `exec` script name is passed to the script untouched, including `--config`,
+`-h`, and `--`. Use `pds help exec` for help with that command.
 
 For `pull`, `-o` or `--output` selects a local file. `pds push bucket -` reads stdin;
 `pds pull path -o -` writes a file named `-`. Use `--` to end option parsing before
@@ -229,9 +244,11 @@ positional arguments, such as `pds push -- bucket -upload`.
 
 `pds exec <name> [args...]` pulls `<name>` from the exec bucket, writes it to a temp
 file with the execute bit set, and runs it with `argv[0]` = `<name>` and the given
-arguments. `PDS_ENDPOINT` is exported with the endpoint that supplied the script so it
-can re-invoke `pds` against the same node. This intentionally pins nested commands rather
-than re-running configured failover. The file is assumed executable, with no extra checks.
+arguments. It exits with the script's exit code, or `128 + signal` if the script is
+terminated by a signal. `PDS_ENDPOINT` is exported with the endpoint that supplied the
+script so it can re-invoke `pds` against the same node. This intentionally pins nested
+commands rather than re-running configured failover. The file is assumed executable,
+with no extra checks.
 
 Example script-driven workflow:
 
@@ -309,11 +326,14 @@ defaults to `0`.
 - PDS follows operator-created symlinks for reads and upload directories, including
   targets outside a bucket.
 - A pushed file's extension is dictated by the bucket, never the client.
-- Pushes are validated, written to a temp file, and atomically renamed, so a partial
-  or invalid upload never becomes `latest`. Validation (json/yaml) is serialized
-  through a single worker so concurrent pushes can't multiply validation memory.
+- Pushes are written to a temp file, validated, and atomically placed (without
+  overwriting an existing versioned file), so a partial, invalid, or colliding upload is
+  never published and leaves previous data and `latest` intact. Validation and placement
+  are serialized so concurrent pushes can't multiply validation memory or race during
+  placement.
 - Pushes are capped at 5 MiB. PDS is for small files. Validators read from the temp
-  file: `json` requires exactly one document, `jsonl` requires one JSON value per
-  line, `yaml` decodes per document.
+  file: `json` requires one document and `jsonl` requires one record per nonblank line,
+  both using the same standard `serde_json` number, UTF-8, and nesting validation;
+  `yaml` decodes per document.
 - `byHost` push isolation is inherent: the host comes from the auth key and only
   `.push` is writable.

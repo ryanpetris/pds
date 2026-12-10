@@ -96,7 +96,7 @@ fn endpoint_resolution_validates_only_requested_addresses() {
         ["http://PDS.example:8080"]
     );
     assert_eq!(
-        resolve_http_urls_with_override(&config, "[2001:db8::1]:2022").unwrap(),
+        resolve_http_urls_with_override(&config, "[2001:0db8:0:0:0:0:0:1]:2022").unwrap(),
         ["http://[2001:db8::1]:8081"]
     );
     assert!(resolve_http_urls_with_override(&config, "[::1]:2200").is_err());
@@ -155,6 +155,8 @@ enum Mode {
     PartialAuth,
     NoAuthMethods,
     DropOpen,
+    StallOpen,
+    StallClose,
     RejectClose,
     RejectWrite,
     SlowFallback,
@@ -365,6 +367,17 @@ struct Sftp {
     ssh: server::Handle,
 }
 
+impl Sftp {
+    async fn wait_for_open(&self) {
+        if self.state.mode == Mode::StallOpen {
+            tokio::time::sleep(Duration::from_secs(
+                SftpConfig::default().request_timeout_secs + 3,
+            ))
+            .await;
+        }
+    }
+}
+
 const FILE_HANDLE: &[u8] = b"file\0\xff";
 const DIR_HANDLE: &[u8] = b"dir\0\xfe";
 
@@ -396,6 +409,7 @@ impl russh_sftp::server::Handler for Sftp {
         _: FileAttributes,
     ) -> Result<FileHandle, Self::Error> {
         self.state.opens.lock().unwrap().push(filename);
+        self.wait_for_open().await;
         if self.state.mode == Mode::DropOpen {
             self.ssh
                 .disconnect(
@@ -446,12 +460,16 @@ impl russh_sftp::server::Handler for Sftp {
     async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
         assert!([FILE_HANDLE, DIR_HANDLE].contains(&handle.as_bytes()));
         self.state.closes.fetch_add(1, Ordering::SeqCst);
+        if self.state.mode == Mode::StallClose {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
         if self.state.mode == Mode::RejectClose {
             return Err(StatusCode::Failure.with_message("validation rejected"));
         }
         Ok(status(id))
     }
     async fn opendir(&mut self, id: u32, _: String) -> Result<FileHandle, Self::Error> {
+        self.wait_for_open().await;
         self.batch = 0;
         Ok(FileHandle {
             id,
@@ -720,17 +738,75 @@ fn operations_stream_in_order_report_close_errors_and_never_replay() {
     client.close().unwrap();
     let first = TestServer::new(Mode::RejectClose, None);
     let client = Client::dial(&cfg(&[&first, &backup])).unwrap();
-    let error = client.push("raw", &mut &b"data"[..]).unwrap_err();
+    let error = client.read_dir("/").unwrap_err();
     assert!(
-        format!("{error:#}").contains("push rejected: Failure: validation rejected"),
+        format!("{error:#}").contains("validation rejected"),
         "{error:#}"
     );
-    assert_eq!(first.state.closes.load(Ordering::SeqCst), 1);
+    let error = client.push("raw", &mut &b"data"[..]).unwrap_err();
+    assert_eq!(error.to_string(), "Failure: validation rejected");
+    assert_eq!(first.state.closes.load(Ordering::SeqCst), 2);
     assert_eq!(backup.state.accepts.load(Ordering::SeqCst), 0);
     let first = TestServer::new(Mode::DropOpen, None);
     let client = Client::dial(&cfg(&[&first, &backup])).unwrap();
     assert!(client.pull("file", &mut Vec::new()).is_err());
     assert_eq!(first.state.opens.lock().unwrap().len(), 1);
+    assert_eq!(backup.state.accepts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn established_session_times_out_a_stalled_request_without_failover() {
+    let first = TestServer::new(Mode::StallOpen, None);
+    let backup = TestServer::new(Mode::Good, None);
+    let client = Client::dial(&cfg(&[&first, &backup])).unwrap();
+    let error = client.pull("file", &mut Vec::new()).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<SftpError>(),
+        Some(SftpError::Timeout)
+    ));
+    wait_until(|| first.state.closed.load(Ordering::SeqCst) == 1);
+    assert!(client.read_dir("/").is_err());
+    assert_eq!(backup.state.accepts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn push_and_list_disconnect_when_the_handle_reply_times_out() {
+    let backup = TestServer::new(Mode::Good, None);
+    for push in [true, false] {
+        let first = TestServer::new(Mode::StallOpen, None);
+        let client = Client::dial(&cfg(&[&first, &backup])).unwrap();
+        client.connection.sftp.set_timeout(1);
+        let error = if push {
+            client.push("raw", &mut &b"data"[..]).unwrap_err()
+        } else {
+            client.read_dir("/").unwrap_err()
+        };
+        assert!(matches!(
+            error.downcast_ref::<SftpError>(),
+            Some(SftpError::Timeout)
+        ));
+        wait_until(|| first.state.closed.load(Ordering::SeqCst) == 1);
+        assert!(client.read_dir("/").is_err());
+        assert_eq!(first.state.closes.load(Ordering::SeqCst), 0);
+    }
+    assert_eq!(backup.state.accepts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn timed_out_upload_close_reports_unknown_commit_without_replay() {
+    let first = TestServer::new(Mode::StallClose, None);
+    let backup = TestServer::new(Mode::Good, None);
+    let client = Client::dial(&cfg(&[&first, &backup])).unwrap();
+    client.connection.sftp.set_timeout(1);
+    let error = client.push("raw", &mut &b"data"[..]).unwrap_err();
+    assert!(error.to_string().contains("may have committed"));
+    assert!(matches!(
+        error.downcast_ref::<SftpError>(),
+        Some(SftpError::Timeout)
+    ));
+    wait_until(|| first.state.closed.load(Ordering::SeqCst) == 1);
+    assert_eq!(first.state.closes.load(Ordering::SeqCst), 1);
+    assert_eq!(*first.state.writes.lock().unwrap(), [(0, b"data".to_vec())]);
     assert_eq!(backup.state.accepts.load(Ordering::SeqCst), 0);
 }
 
@@ -896,7 +972,7 @@ fn native_server_streaming_metadata_exec_and_validation() {
     client.push("json", &mut &valid[..]).unwrap();
     assert_eq!(fs::read(root.join("json/latest.json")).unwrap(), valid);
     let error = client.push("json", &mut &b"invalid json"[..]).unwrap_err();
-    assert!(format!("{error:#}").contains("push rejected"));
+    assert!(format!("{error:#}").contains("invalid json"));
     assert_eq!(fs::read(root.join("json/latest.json")).unwrap(), valid);
     assert!(
         client
@@ -924,7 +1000,7 @@ fn native_server_streaming_metadata_exec_and_validation() {
     );
     assert_eq!(fields.next().unwrap(), b"--\0--option=value\0a\xff\0");
     assert!(!script_path.parent().unwrap().exists());
-    assert_eq!(client.exec("signal.sh", &[]).unwrap(), 255);
+    assert_eq!(client.exec("signal.sh", &[]).unwrap(), 128 + libc::SIGTERM);
     assert!(client.exec("missing", &[]).is_err());
     client.close().unwrap();
 

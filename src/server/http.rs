@@ -4,7 +4,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use hyper::{Method, Request, Response, StatusCode, header};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use jiff::{SignedDuration, Timestamp, civil::datetime};
+use jiff::Timestamp;
 use serde::Serialize;
 use tokio::{net::TcpListener, task::JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -12,7 +12,7 @@ use tower_http::services::ServeFile;
 
 use super::{
     Server,
-    fs::{Resolved, View},
+    fs::{Resolved, View, missing},
 };
 use crate::{Result, store};
 
@@ -80,13 +80,12 @@ struct Entry {
 enum Prepared {
     Bytes(&'static str, Vec<u8>),
     File(PathBuf),
-    MissingPush,
 }
 
 fn prepare(config: Arc<crate::config::Server>, path: &str) -> Result<Prepared> {
     let view = View { config, host: None };
     match view.resolve(path)? {
-        Resolved::Bucket { push: true, .. } => return Ok(Prepared::MissingPush),
+        Resolved::Bucket { push: true, .. } => return Err(missing()),
         Resolved::Bucket {
             bucket, meta: true, ..
         } => return Ok(Prepared::Bytes("application/yaml", store::meta(bucket)?)),
@@ -109,7 +108,7 @@ fn prepare(config: Arc<crate::config::Server>, path: &str) -> Result<Prepared> {
                     name: entry.name.to_string_lossy().into_owned(),
                     size: entry.metadata.len(),
                     is_dir: entry.metadata.is_dir(),
-                    mod_time: format_mtime(entry.metadata.mtime())?,
+                    mod_time: Timestamp::from_second(entry.metadata.mtime())?.to_string(),
                 });
             }
             if sub.is_empty() {
@@ -137,20 +136,6 @@ fn prepare(config: Arc<crate::config::Server>, path: &str) -> Result<Prepared> {
         })
         .collect();
     json(entries)
-}
-
-fn format_mtime(seconds: i64) -> Result<String> {
-    let utc = datetime(1970, 1, 1, 0, 0, 0, 0).checked_add(SignedDuration::from_secs(seconds))?;
-    Ok(format!("{utc}Z"))
-}
-
-#[test]
-fn directory_mtime_covers_the_last_day_of_year_9999() {
-    assert_eq!(
-        format_mtime(253_402_300_799).unwrap(),
-        "9999-12-31T23:59:59Z"
-    );
-    assert!(format_mtime(253_402_300_800).is_err());
 }
 
 fn json(entries: Vec<Entry>) -> Result<Prepared> {
@@ -185,9 +170,6 @@ impl Server {
                     Ok(response) => response.map(BodyExt::boxed_unsync),
                     Err(err) => store_error(err.into(), head),
                 }
-            }
-            Ok(Ok(Prepared::MissingPush)) => {
-                error(StatusCode::NOT_FOUND, "404 page not found", head)
             }
             Ok(Err(err)) => store_error(err, head),
             Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", head),

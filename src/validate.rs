@@ -1,5 +1,5 @@
 use std::fmt;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read};
 use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
@@ -40,17 +40,22 @@ impl Validator {
     pub fn validate(&self, reader: impl Read) -> Result<()> {
         match self {
             Self::None => Ok(()),
-            Self::Json => validate_json(reader, true).context("invalid json"),
+            Self::Json => {
+                serde_json::from_reader::<_, serde_json::Value>(BufReader::new(reader))
+                    .context("invalid json")?;
+                Ok(())
+            }
             Self::Jsonl => {
                 let mut records = 0;
                 for (i, line) in BufReader::new(reader).split(b'\n').enumerate() {
                     let line = line.context("invalid jsonl")?;
-                    let line = String::from_utf8_lossy(&line);
-                    let line = line.trim();
-                    if line.is_empty() {
+                    if line
+                        .iter()
+                        .all(|&byte| matches!(byte, b' ' | b'\t' | b'\r'))
+                    {
                         continue;
                     }
-                    validate_json(line.as_bytes(), false).with_context(|| {
+                    serde_json::from_slice::<serde_json::Value>(&line).with_context(|| {
                         format!(
                             "invalid jsonl: line {} is not a single valid json value",
                             i + 1
@@ -77,93 +82,6 @@ fn validate_yaml(mut reader: impl Read) -> Result<()> {
         serde_yaml_ng::Value::deserialize(document)?;
     }
     Ok(())
-}
-
-fn validate_json(reader: impl Read, check_numbers: bool) -> Result<()> {
-    let reader = JsonReader {
-        reader,
-        check_numbers,
-        number: Vec::new(),
-        depth: 0,
-        quoted: false,
-        escaped: false,
-    };
-    let mut decoder = serde_json::Deserializer::from_reader(BufReader::new(reader));
-    decoder.disable_recursion_limit();
-    serde::de::IgnoredAny::deserialize(&mut decoder)?;
-    decoder.end()?;
-    Ok(())
-}
-
-struct JsonReader<R> {
-    reader: R,
-    check_numbers: bool,
-    number: Vec<u8>,
-    depth: u32,
-    quoted: bool,
-    escaped: bool,
-}
-
-impl<R> JsonReader<R> {
-    fn end_number(&mut self) -> io::Result<()> {
-        if !self.number.is_empty() {
-            let text = std::str::from_utf8(&self.number).expect("JSON number is ASCII");
-            if text.parse::<f64>().is_ok_and(|number| !number.is_finite()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "JSON number out of float64 range",
-                ));
-            }
-            self.number.clear();
-        }
-        Ok(())
-    }
-}
-
-impl<R: Read> Read for JsonReader<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let count = self.reader.read(buffer)?;
-        for &byte in &buffer[..count] {
-            if self.quoted {
-                if self.escaped {
-                    self.escaped = false;
-                } else if byte == b'\\' {
-                    self.escaped = true;
-                } else if byte == b'"' {
-                    self.quoted = false;
-                }
-                continue;
-            }
-            if self.check_numbers {
-                if byte.is_ascii_digit()
-                    || byte == b'-'
-                    || (!self.number.is_empty() && b".+eE".contains(&byte))
-                {
-                    self.number.push(byte);
-                } else {
-                    self.end_number()?;
-                }
-            }
-            match byte {
-                b'"' => self.quoted = true,
-                b'[' | b'{' => {
-                    self.depth += 1;
-                    if self.depth > 10000 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "JSON exceeds maximum depth",
-                        ));
-                    }
-                }
-                b']' | b'}' => self.depth = self.depth.saturating_sub(1),
-                _ => {}
-            }
-        }
-        if count == 0 {
-            self.end_number()?;
-        }
-        Ok(count)
-    }
 }
 
 impl From<&str> for Validator {
@@ -249,8 +167,12 @@ mod tests {
             ("jsonl", "{\"a\":1}\n{\"b\":2}\n", true),
             ("jsonl", "{\"a\":1}", true),
             ("jsonl", "{\"a\":1}\n\n{\"b\":2}", true),
+            ("jsonl", " \t\r\n{}\r\n\t\r\ntrue", true),
             ("jsonl", "", false),
             ("jsonl", "   \n", false),
+            ("jsonl", "\u{a0}{}\u{a0}\n", false),
+            ("jsonl", "{}\n\u{2003}\n", false),
+            ("jsonl", "{}\n\x0c\n", false),
             ("jsonl", "{} {}\n", false),
             ("jsonl", "{\n\"a\":1\n}\n", false),
             ("jsonl", "{\n", false),
@@ -272,20 +194,27 @@ mod tests {
     }
 
     #[test]
-    fn json_matches_go_numeric_unicode_and_depth_rules() {
-        assert!(validate("json", b"1e1000".as_slice()).is_err());
-        validate("jsonl", b"1e1000\n".as_slice()).unwrap();
-        for data in [b"\"\\ud800\"".as_slice(), b"\"\xff\"", b"{\"\xff\":0}"] {
-            validate("json", data).unwrap();
-            validate("jsonl", data).unwrap();
+    fn json_and_jsonl_share_parser_rules() {
+        let nested = format!("{}0{}", "[".repeat(64), "]".repeat(64));
+        let too_deep = nested.replace('0', &nested);
+        for name in ["json", "jsonl"] {
+            for data in [
+                b"1e100".as_slice(),
+                b"\"\\ud801\\udc00\"",
+                nested.as_bytes(),
+            ] {
+                validate(name, data).unwrap();
+            }
+            for data in [
+                b"1e1000".as_slice(),
+                b"\"\\ud800\"",
+                b"\"\xff\"",
+                b"{\"\xff\":0}",
+                too_deep.as_bytes(),
+            ] {
+                assert!(validate(name, data).is_err(), "{name} {data:?}");
+            }
         }
-        validate("jsonl", "\u{a0}{}\u{a0}\n\u{2003}\n".as_bytes()).unwrap();
-        let nested = format!("{}0{}", "[".repeat(10000), "]".repeat(10000));
-        validate("json", nested.as_bytes()).unwrap();
-        validate("jsonl", nested.as_bytes()).unwrap();
-        let too_deep = format!("[{nested}]");
-        assert!(validate("json", too_deep.as_bytes()).is_err());
-        assert!(validate("jsonl", too_deep.as_bytes()).is_err());
     }
 
     #[test]

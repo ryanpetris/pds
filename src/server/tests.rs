@@ -312,6 +312,14 @@ async fn sftp_fstat_uses_open_file_after_replacement() {
     let mut upload = sftp.create("raw/.push").await.unwrap();
     upload.write_all(b"old").await.unwrap();
     upload.close().await.unwrap();
+    std::fs::File::open(fixture.dir.path().join("raw/latest.bin"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH - Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(
+        sftp.metadata("raw/latest.bin").await.unwrap().mtime,
+        Some(0)
+    );
     let mut old = sftp.open("raw/latest.bin").await.unwrap();
 
     let mut upload = sftp.create("raw/.push").await.unwrap();
@@ -319,7 +327,9 @@ async fn sftp_fstat_uses_open_file_after_replacement() {
     upload.close().await.unwrap();
 
     assert_eq!(sftp.metadata("raw/latest.bin").await.unwrap().len(), 11);
-    assert_eq!(old.metadata().await.unwrap().len(), 3);
+    let old_metadata = old.metadata().await.unwrap();
+    assert_eq!(old_metadata.len(), 3);
+    assert_eq!(old_metadata.mtime, Some(0));
     let mut bytes = Vec::new();
     old.read_to_end(&mut bytes).await.unwrap();
     assert_eq!(bytes, b"old");
@@ -579,6 +589,14 @@ async fn http_ranges_head_preconditions_and_virtual_entries() {
             StatusCode::NOT_FOUND
         );
     }
+    std::fs::write(fixture.dir.path().join("raw/.push"), b"hidden").unwrap();
+    let (status, headers, bytes) = http(&fixture.server, "GET", "/raw/.push", &[]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(bytes, "not found\n");
+    let (status, head_headers, bytes) = http(&fixture.server, "HEAD", "/raw/.push", &[]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(head_headers, headers);
+    assert!(bytes.is_empty());
     assert_eq!(
         http(&fixture.server, "POST", "/raw/sample", &[]).await.0,
         StatusCode::METHOD_NOT_ALLOWED
@@ -601,7 +619,16 @@ async fn ordinary_symlinks_follow_outside_buckets() {
     let (addr, stop, task) = fixture.start().await;
     let (_, sftp) = connect(&fixture, addr, true).await;
     assert_eq!(sftp.read("raw/link").await.unwrap(), b"outside");
-    assert_eq!(sftp.symlink_metadata("raw/link").await.unwrap().len(), 7);
+    let target = sftp.symlink_metadata("raw/link").await.unwrap();
+    assert_eq!(target.len(), 7);
+    assert!(target.is_regular());
+    let link = sftp
+        .read_dir("raw")
+        .await
+        .unwrap()
+        .find(|entry| entry.file_name() == "link")
+        .unwrap();
+    assert!(link.metadata().is_symlink());
     stop.cancel();
     tokio::time::timeout(Duration::from_secs(3), task)
         .await

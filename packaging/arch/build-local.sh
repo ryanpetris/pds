@@ -27,8 +27,8 @@ if git -C "$repo_root" rev-parse --git-dir >/dev/null 2>&1; then
 		pkgver="$(printf '%s' "$describe" \
 			| sed -E 's/^v//; s/-0-g[0-9a-f]+$//; s/-([0-9]+)-g/.r\1.g/')"
 	else
-		count="$(git -C "$repo_root" rev-list --count HEAD 2>/dev/null || echo 0)"
-		short="$(git -C "$repo_root" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+		count="$(git -C "$repo_root" rev-list --count HEAD)"
+		short="$(git -C "$repo_root" rev-parse --short HEAD)"
 		pkgver="0.0.0.r${count}.g${short}"
 	fi
 else

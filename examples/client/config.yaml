@@ -16,8 +16,10 @@ endpoints:
     sshPort: 2202
     # httpPort: 8081
 
-# Optional total setup budget for each endpoint (default: 10s). This covers
-# DNS, TCP, the SSH handshake/authentication, and SFTP startup.
+# Optional setup-only budget for each endpoint (default: 10s). This covers
+# DNS, TCP, the SSH handshake and authentication, and SFTP startup. Once
+# connected, SFTP requests use the client library's default 10s per-reply
+# timeout, not a total transfer timeout.
 # dialTimeout: 10s
 
 # Pinned server host keys. Any match is accepted, so list every node in a
@@ -38,4 +40,5 @@ trustedKeys:
 # failures try the next endpoint without downgrading; an untrusted host key or
 # exhausted auth rejection aborts immediately. PDS_ENDPOINT=host:port is a
 # singular hard override that disables this list. Failover only establishes the
-# initial session; commands are not replayed after a connected endpoint fails.
+# initial session. Commands, especially push, are never replayed after a
+# connected endpoint fails.

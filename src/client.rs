@@ -5,7 +5,7 @@ use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail, ensure};
 use russh::client::{self, AuthResult, Handle};
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{ChannelMsg, Disconnect};
-use russh_sftp::client::{RawSftpSession, error::Error as SftpError};
+use russh_sftp::client::{Config as SftpConfig, RawSftpSession, error::Error as SftpError};
 use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode};
 use tokio::net::TcpStream as AsyncTcpStream;
 use tokio::runtime::{Builder, Runtime};
@@ -64,10 +64,7 @@ fn resolve_http_urls_with_override(cfg: &config::Client, override_: &str) -> Res
     let mut urls = Vec::new();
     for (i, endpoint) in cfg.endpoints.iter().enumerate() {
         if !override_.is_empty() {
-            if endpoint.host.trim().is_empty() || !(1..=65535).contains(&endpoint.ssh_port) {
-                continue;
-            }
-            if !same_endpoint(override_, &resolve_address(endpoint, false)?) {
+            if !endpoint.matches_ssh_override(override_) {
                 continue;
             }
         } else if endpoint.http_port == 0 {
@@ -119,29 +116,6 @@ fn resolve_address(endpoint: &config::ClientEndpoint, http: bool) -> Result<Stri
         Ok(format!("[{host}]:{port}"))
     } else {
         Ok(format!("{host}:{port}"))
-    }
-}
-
-fn same_endpoint(a: &str, b: &str) -> bool {
-    fn split(input: &str) -> Option<(&str, i64)> {
-        let (host, port) = if let Some(rest) = input.strip_prefix('[') {
-            let (host, port) = rest.split_once("]:")?;
-            if host.contains(['[', ']']) {
-                return None;
-            }
-            (host, port)
-        } else {
-            let (host, port) = input.split_once(':')?;
-            if host.contains(['[', ']']) || port.contains(':') {
-                return None;
-            }
-            (host, port)
-        };
-        Some((norm_host(host), port.parse().ok()?))
-    }
-    match (split(a), split(b)) {
-        (Some((ah, ap)), Some((bh, bp))) => ah.eq_ignore_ascii_case(bh) && ap == bp,
-        _ => false,
     }
 }
 
@@ -253,6 +227,24 @@ struct Connection {
     socket: Socket,
 }
 
+impl Connection {
+    fn abort(&self) {
+        let _ = self.socket.0.shutdown(Shutdown::Both);
+        let _ = self.sftp.close_session();
+    }
+
+    fn opened_handle(
+        &self,
+        reply: Result<russh_sftp::protocol::Handle, SftpError>,
+    ) -> Result<SftpHandle> {
+        if matches!(reply, Err(SftpError::Timeout)) {
+            // A late OPEN or OPENDIR reply leaves its handle on the server until disconnect.
+            self.abort();
+        }
+        Ok(reply?.handle)
+    }
+}
+
 async fn dial_connection(
     endpoint: &str,
     signers: &[Arc<PrivateKey>],
@@ -260,9 +252,8 @@ async fn dial_connection(
     rejected: Arc<Mutex<Option<String>>>,
     username: &str,
 ) -> Result<Connection> {
-    let stream = AsyncTcpStream::connect(endpoint)
-        .await
-        .context("TCP dial")?;
+    let target = config::tcp_host_port(endpoint).context("TCP dial")?;
+    let stream = AsyncTcpStream::connect(target).await.context("TCP dial")?;
     let stream = stream.into_std()?;
     let socket = Socket(stream.try_clone()?);
     let stream = AsyncTcpStream::from_std(stream)?;
@@ -335,12 +326,13 @@ async fn dial_connection(
     }
     let sftp = RawSftpSession::new_with_config(
         channel.into_stream(),
-        russh_sftp::client::Config {
+        SftpConfig {
             request_timeout_secs: u64::MAX,
             ..Default::default()
         },
     );
     sftp.init().await.context("starting SFTP")?;
+    sftp.set_timeout(SftpConfig::default().request_timeout_secs);
     Ok(Connection { ssh, sftp, socket })
 }
 
@@ -420,7 +412,7 @@ impl Client {
 
     pub fn pull(&self, remote: &str, out: &mut dyn Write) -> Result<()> {
         self.runtime.block_on(async {
-            let handle = self
+            let reply = self
                 .connection
                 .sftp
                 .open(
@@ -428,8 +420,8 @@ impl Client {
                     OpenFlags::READ,
                     FileAttributes::empty(),
                 )
-                .await?
-                .handle;
+                .await;
+            let handle = self.connection.opened_handle(reply)?;
             let result = self.copy_from(&handle, out).await;
             let _ = self.connection.sftp.close(handle).await;
             result
@@ -457,42 +449,37 @@ impl Client {
 
     pub fn read_dir(&self, remote: &str) -> Result<Vec<DirEntry>> {
         self.runtime.block_on(async {
-            let handle = self
-                .connection
-                .sftp
-                .opendir(remote_path(&[remote]))
-                .await?
-                .handle;
-            let result = async {
-                let mut entries = Vec::new();
-                loop {
-                    match self.connection.sftp.readdir(&handle).await {
-                        Ok(batch) => entries.extend(
-                            batch
-                                .files
-                                .into_iter()
-                                .filter(|file| file.filename != "." && file.filename != "..")
-                                .map(|file| DirEntry {
-                                    name: file
-                                        .filename
-                                        .trim_end_matches('/')
-                                        .rsplit('/')
-                                        .next()
-                                        .unwrap_or("")
-                                        .into(),
-                                    is_dir: file.attrs.is_dir(),
-                                }),
-                        ),
-                        Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
-                            return Ok(entries);
-                        }
-                        Err(error) => return Err(error.into()),
+            let reply = self.connection.sftp.opendir(remote_path(&[remote])).await;
+            let handle = self.connection.opened_handle(reply)?;
+            let mut entries = Vec::new();
+            let result = loop {
+                match self.connection.sftp.readdir(&handle).await {
+                    Ok(batch) => entries.extend(
+                        batch
+                            .files
+                            .into_iter()
+                            .filter(|file| file.filename != "." && file.filename != "..")
+                            .map(|file| DirEntry {
+                                name: file
+                                    .filename
+                                    .trim_end_matches('/')
+                                    .rsplit('/')
+                                    .next()
+                                    .unwrap_or("")
+                                    .into(),
+                                is_dir: file.attrs.is_dir(),
+                            }),
+                    ),
+                    Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
+                        break Ok(());
                     }
+                    Err(error) => break Err(error),
                 }
-            }
-            .await;
-            let _ = self.connection.sftp.close(handle).await;
-            result
+            };
+            let closed = self.connection.sftp.close(handle).await;
+            result?;
+            closed?;
+            Ok(entries)
         })
     }
 
@@ -500,7 +487,7 @@ impl Client {
     /// An input or write error ends the connection without closing the upload handle.
     pub fn push(&self, bucket: &str, input: &mut dyn Read) -> Result<()> {
         self.runtime.block_on(async {
-            let handle = self
+            let reply = self
                 .connection
                 .sftp
                 .open(
@@ -508,8 +495,8 @@ impl Client {
                     OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
                     FileAttributes::empty(),
                 )
-                .await?
-                .handle;
+                .await;
+            let handle = self.connection.opened_handle(reply)?;
             let result: Result<()> = async {
                 let mut buffer = [0; 32768];
                 let mut offset = 0;
@@ -531,16 +518,18 @@ impl Client {
             .await;
             if let Err(error) = result {
                 // Closing an incomplete upload can commit it. End the session first.
-                let _ = self.connection.socket.0.shutdown(Shutdown::Both);
-                let _ = self.connection.sftp.close_session();
+                self.connection.abort();
                 return Err(error);
             }
-            self.connection
-                .sftp
-                .close(handle)
-                .await
-                .context("push rejected")?;
-            Ok(())
+            match self.connection.sftp.close(handle).await {
+                Ok(_) => Ok(()),
+                Err(error @ SftpError::Status(_)) => Err(error.into()),
+                Err(error) => {
+                    self.connection.abort();
+                    Err(error)
+                        .context("upload close was not confirmed. The server may have committed it")
+                }
+            }
         })
     }
 
@@ -549,7 +538,7 @@ impl Client {
     }
 
     /// Run a downloaded script with inherited process state and the selected endpoint.
-    /// Return 255 when the script terminates by signal.
+    /// Return 128 plus the signal number when the script terminates by signal.
     pub fn exec(&self, name: &str, args: &[OsString]) -> Result<i32> {
         let dir = tempfile::Builder::new().prefix("pds-exec-").tempdir()?;
         let base = name.trim_end_matches('/').rsplit('/').next().unwrap_or(".");
@@ -574,7 +563,9 @@ impl Client {
             .stderr(Stdio::inherit())
             .env("PDS_ENDPOINT", &self.endpoint)
             .status()?;
-        Ok(status.code().unwrap_or(255))
+        Ok(status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().expect("child exited or was signaled")))
     }
 
     pub fn close(self) -> Result<()> {

@@ -5,16 +5,18 @@
 #   ~/.config/pds/server/config.yaml        (per-user, highest precedence)
 # Drop-ins in the sibling config.d/ directory override the base file.
 #
-# Host keys are NOT configured here: pdsd uses ~/.ssh/id_* (override with -ssh-dir).
+# Host keys are NOT configured here: pdsd uses ~/.ssh/id_* (override with --ssh-dir).
 
 sshListen: ":2222"
 
-# `sshListen` (and `httpListen` below) accept three forms:
-#   ":2222"            — all interfaces on this port
-#   "127.0.0.1:2222"   — a specific IP (IPv6 as "[::1]:2222")
+# `sshListen` (and `httpListen` below) accept four forms:
+#   ":2222"            — all interfaces, dual-stack IPv4/IPv6 (IPv4 fallback)
+#   "127.0.0.1:2222"   — an explicit IP using its native family (IPv6 as "[::1]:2222")
 #   "myhost:2222"      — a hostname, resolved and bound once at startup
 #   "iface:eth0:2222"  — track a network interface's addresses (see below)
-# The first three are bound once; if the bind fails, pdsd exits.
+# Ports must be numeric unsigned integers (0-65535), with explicit 0 for an
+# OS-assigned port. The first three forms are bound once, and pdsd exits if
+# the bind fails.
 #
 # The "iface:" form binds the current addresses of the named interface and keeps
 # them in sync as addresses come and go (e.g. a VPN like tailscale0 coming up).
