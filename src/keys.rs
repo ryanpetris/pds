@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -8,6 +7,7 @@ use russh::keys::ssh_key::public::KeyData;
 pub use russh::keys::{Algorithm, Certificate, PrivateKey, PublicKey};
 
 use crate::config::ClientEntry;
+use crate::paths;
 
 pub type TrustedSet = HashSet<KeyData>;
 pub type ClientHostMap = HashMap<KeyData, String>;
@@ -131,9 +131,7 @@ pub fn load_signers(dir: impl AsRef<Path>) -> Result<(Vec<PrivateKey>, Vec<Strin
 }
 
 pub fn default_ssh_dir() -> Option<PathBuf> {
-    env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(|home| Path::new(&home).join(".ssh"))
+    paths::home_dir().map(|home| home.join(".ssh"))
 }
 
 #[cfg(test)]

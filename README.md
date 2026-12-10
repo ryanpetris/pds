@@ -118,21 +118,26 @@ endpoint order, or only the matching endpoint's URL when `PDS_ENDPOINT` is set
 
 ## Configuration
 
-Config is loaded systemd-style from three tiers, lowest to highest precedence:
+Config is loaded systemd-style from vendor, system, and optional per-user tiers, lowest
+to highest precedence:
 
 ```
 /usr/lib/pds/<role>          (vendor/package defaults)
 /etc/pds/<role>              (system administrator)
-$XDG_CONFIG_HOME/pds/<role>  (per-user; default ~/.config)
+$XDG_CONFIG_HOME/pds/<role>  (optional per-user, default $HOME/.config)
 ```
 
-where `<role>` is `client` (for `pds`) or `server` (for `pdsd`). Within each tier,
-`config.yaml` is applied first, then every `config.d/*.yaml` in lexical order (so
-drop-ins override the tier's base). Nothing is required to exist; the merged result
-must simply contain everything required. Maps merge by key, lists are unioned, and
-scalars are overridden by the higher tier. The client's ordered `endpoints` list is the
-exception: a higher layer replaces it so that layer can choose a new primary. An optional
-`--config FILE` is merged last, at the highest precedence.
+where `<role>` is `client` (for `pds`) or `server` (for `pdsd`). When `XDG_CONFIG_HOME`
+is nonempty, the per-user tier is `$XDG_CONFIG_HOME/pds/<role>`. When `XDG_CONFIG_HOME`
+is unset or empty and `HOME` is nonempty, it is `$HOME/.config/pds/<role>`. When both
+are unset or empty, the per-user tier is omitted. Within each tier, `config.yaml` is
+applied first, then every `config.d/*.yaml` in lexical order (so drop-ins override the
+tier's base). No tier file is required to exist, and the merged result must simply
+contain everything required. Maps merge by key, lists are unioned, and scalars are
+overridden by the higher tier. The client's ordered `endpoints` list is the exception: a
+higher layer replaces it so that layer can choose a new primary. An optional
+`--config FILE` is merged last, at the highest precedence. A missing explicit `--config`
+file is an error.
 
 Config files use standard YAML with camelCase keys and typed field values, merged under
 the layer rules above. Each key entry in `trustedKeys` and `authorizedKeys` is one
@@ -324,7 +329,9 @@ toolchain and binutils, Bash, GNU tar, gzip, and coreutils. Run
 `scripts/build-release.sh` with no arguments. It uses Rust's bundled `rust-lld` and
 writes `dist/pds-linux-x86_64.tar.gz` and `dist/pds-linux-arm64.tar.gz`, each
 containing `pds` and `pdsd`. `SOURCE_DATE_EPOCH` sets the archive timestamp and
-defaults to `0`.
+defaults to `0`. To remap Cargo source paths, the script uses `CARGO_HOME` when
+nonempty, falling back to `$HOME/.cargo` when `HOME` is nonempty. It requires at least
+one of `CARGO_HOME` or `HOME` to be nonempty.
 
 ## Security notes
 

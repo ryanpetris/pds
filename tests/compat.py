@@ -76,6 +76,17 @@ def environment(root):
     return env
 
 
+def without_home(env, value):
+    """Return env with HOME and XDG_CONFIG_HOME unset when value is None, else set to value."""
+    env = env.copy()
+    for name in ("HOME", "XDG_CONFIG_HOME"):
+        if value is None:
+            env.pop(name, None)
+        else:
+            env[name] = value
+    return env
+
+
 def generate_key(path):
     path.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "compat",
@@ -303,13 +314,21 @@ class Compat(unittest.TestCase):
         self.assertEqual(self.run_client("endpoint", config=override).stdout,
                          b"override.example:2223\n")
 
-    def test_config_defaults_to_home_dot_config(self):
-        env = self.env.copy()
-        env.pop("XDG_CONFIG_HOME")
-        root = Path(env["HOME"]) / ".config" / "pds" / "client"
-        reset_config(root, dict(CLIENT_RESET, endpoints=[
-            dict(host="home.example", sshPort=2222)]))
-        self.assertEqual(self.run_client("endpoint", env=env).stdout, b"home.example:2222\n")
+    def test_config_prefers_xdg_then_home_dot_config(self):
+        xdg = Path(self.env["XDG_CONFIG_HOME"]) / "pds" / "client"
+        home = Path(self.env["HOME"]) / ".config" / "pds" / "client"
+        for root, host in ((xdg, "xdg.example"), (home, "home.example")):
+            reset_config(root, dict(CLIENT_RESET, endpoints=[dict(host=host, sshPort=2222)]))
+        self.assertEqual(self.run_client("endpoint").stdout, b"xdg.example:2222\n")
+        for value in (None, ""):
+            with self.subTest(value=value):
+                env = self.env.copy()
+                if value is None:
+                    env.pop("XDG_CONFIG_HOME")
+                else:
+                    env["XDG_CONFIG_HOME"] = value
+                self.assertEqual(self.run_client("endpoint", env=env).stdout,
+                                 b"home.example:2222\n")
 
     def test_client_lists_union_and_empty_list_preserves_entries(self):
         server = self.server()
@@ -371,11 +390,33 @@ class Compat(unittest.TestCase):
                                         capture_output=True, timeout=5)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(b"set HOME or pass --ssh-dir", result.stderr)
+                tilde = write_config(server.root / "tilde.yaml", dict(
+                    server.config, buckets=dict(home=dict(path="~/scripts"))))
+                result = subprocess.run([server.binary, "--config", str(tilde),
+                                         "--ssh-dir", str(server.ssh_dir)],
+                                        env=server.env, cwd=server.root,
+                                        capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(b"~/scripts", result.stderr)
+                self.assertIn(b"HOME", result.stderr)
                 for args in (["--help"], ["completion", "bash"]):
                     subprocess.run([server.binary, *args], env=server.env, cwd=server.root,
                                    check=True, capture_output=True, timeout=5)
                 server.start()
                 self.assertIn("scripts/", self.names(config=self.config(server)))
+
+    def test_server_ignores_working_directory_config_without_home(self):
+        if self.reference:
+            self.skipTest("candidate config discovery")
+        for value in (None, ""):
+            with self.subTest(value=value):
+                # Null drops inherited system buckets, whose ~ paths need HOME.
+                server = Server(self, overrides=dict(buckets=None, execBucket=""))
+                write_config(server.root / ".config" / "pds" / "server" / "config.yaml",
+                             dict(workingDirectoryMarker=True))
+                server.env = without_home(server.env, value)
+                server.start()
+                self.run_client("ls", config=self.config(server))
 
     def test_default_client_identity_is_discovered(self):
         server = self.server()
@@ -943,6 +984,16 @@ class CandidateClientCompat(Compat):
                 result = self.run_client("ls", config=config, env=env, code=None)
                 self.assertIn(b"identity ~/.ssh/id_ed25519", result.stderr)
                 self.assertIn(b"HOME is not defined", result.stderr)
+
+    def test_client_ignores_working_directory_config_without_home(self):
+        write_config(self.root / ".config" / "pds" / "client" / "config.yaml",
+                     dict(workingDirectoryMarker=True))
+        config = self.config(endpoints=[dict(host="explicit.example", sshPort=22)])
+        for value in (None, ""):
+            with self.subTest(value=value):
+                env = without_home(self.env, value)
+                result = self.run_client("endpoint", config=config, env=env)
+                self.assertEqual(result.stdout, b"explicit.example:22\n")
 
 
 def binaries(required, optional):

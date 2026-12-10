@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::env;
 use std::fs;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
@@ -9,6 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::{Mapping, Value};
 
+use crate::paths;
 use crate::validate::Validator;
 
 pub const NAME_SELF: &str = ".self";
@@ -399,14 +399,12 @@ pub fn valid_extension(extension: &str) -> bool {
 }
 
 pub fn expand_user(path: impl AsRef<Path>) -> Result<PathBuf> {
-    expand_user_at(path.as_ref(), env::var_os("HOME").as_deref().map(Path::new))
+    expand_user_at(path.as_ref(), paths::home_dir)
 }
 
-fn expand_user_at(path: &Path, home: Option<&Path>) -> Result<PathBuf> {
+fn expand_user_at(path: &Path, home: impl FnOnce() -> Option<PathBuf>) -> Result<PathBuf> {
     if let Ok(rest) = path.strip_prefix("~") {
-        let home = home
-            .filter(|home| !home.as_os_str().is_empty())
-            .context("HOME is not defined")?;
+        let home = home().context("HOME is not defined. Set HOME or use a literal path.")?;
         Ok(home.join(rest))
     } else {
         Ok(path.into())
@@ -414,20 +412,15 @@ fn expand_user_at(path: &Path, home: Option<&Path>) -> Result<PathBuf> {
 }
 
 pub fn tier_roots(role: Role) -> Vec<PathBuf> {
-    let xdg = env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map_or_else(
-            || PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".config"),
-            PathBuf::from,
-        );
-    [
-        PathBuf::from("/usr/lib/pds"),
-        PathBuf::from("/etc/pds"),
-        xdg.join("pds"),
-    ]
-    .into_iter()
-    .map(|root| root.join(role.as_str()))
-    .collect()
+    let role = role.as_str();
+    let mut roots = vec![
+        Path::new("/usr/lib/pds").join(role),
+        Path::new("/etc/pds").join(role),
+    ];
+    if let Some(config_home) = paths::config_home() {
+        roots.push(config_home.join("pds").join(role));
+    }
+    roots
 }
 
 pub fn layer_files(root: impl AsRef<Path>) -> Vec<PathBuf> {
@@ -636,6 +629,11 @@ mod tests {
         let files = layer_files(&roots[2]);
         assert_eq!(files.len(), 3);
         assert!(files[1].ends_with("10-first.yaml"));
+        let server: Server =
+            decode(load_merged_from_roots(Role::Server, &roots[..2], None).unwrap()).unwrap();
+        server.validate().unwrap();
+        assert_eq!(server.ssh_listen, ":2");
+        assert!(server.buckets.contains_key("scripts"));
         let server: Server =
             decode(load_merged_from_roots(Role::Server, &roots, None).unwrap()).unwrap();
         server.validate().unwrap();
@@ -1036,16 +1034,40 @@ mod tests {
 
     #[test]
     fn home_expansion_leaves_other_paths_alone() {
-        assert_eq!(expand_user("/").unwrap(), Path::new("/"));
+        for path in ["/", "~other/data", "relative/./data"] {
+            let path = Path::new(path);
+            assert_eq!(
+                expand_user_at(path, || panic!("literal path does not need HOME"))
+                    .unwrap()
+                    .as_os_str(),
+                path.as_os_str()
+            );
+        }
+    }
+
+    #[test]
+    fn home_expansion_requires_home_for_tilde() {
+        let error = expand_user_at(Path::new("~/data"), || None).unwrap_err();
         assert_eq!(
-            expand_user("~other/data").unwrap(),
-            Path::new("~other/data")
+            error.to_string(),
+            "HOME is not defined. Set HOME or use a literal path."
         );
-        let home = PathBuf::from(env::var_os("HOME").unwrap());
-        assert_eq!(expand_user("~").unwrap(), home);
+    }
+
+    #[test]
+    fn home_expansion_preserves_non_utf8() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let home = Path::new(OsStr::from_bytes(b"/home-\xff"));
         assert_eq!(
-            expand_user("~/buckets/data").unwrap(),
-            home.join("buckets/data")
+            expand_user_at(Path::new("~"), || Some(home.into())).unwrap(),
+            home
+        );
+        let path = Path::new(OsStr::from_bytes(b"~/data-\xfe"));
+        assert_eq!(
+            expand_user_at(path, || Some(home.into())).unwrap(),
+            home.join(OsStr::from_bytes(b"data-\xfe"))
         );
     }
 
@@ -1058,7 +1080,7 @@ mod tests {
         fs::create_dir_all(target.join("nested")).unwrap();
         std::os::unix::fs::symlink(target.join("nested"), home.join("link")).unwrap();
 
-        let expanded = expand_user_at(Path::new("~/link/.."), Some(&home)).unwrap();
+        let expanded = expand_user_at(Path::new("~/link/.."), || Some(home.clone())).unwrap();
         assert_eq!(expanded, home.join("link/.."));
         assert_eq!(
             expanded.canonicalize().unwrap(),

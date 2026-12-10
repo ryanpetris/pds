@@ -2,6 +2,11 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+cargo_source_dir=${CARGO_HOME:-}
+if [[ -z $cargo_source_dir ]]; then
+    cargo_source_dir="${HOME:?set CARGO_HOME or HOME to locate Cargo sources}/.cargo"
+fi
+
 rust_sysroot=$(rustc --print sysroot)
 rust_host=$(rustc -vV | sed -n 's/^host: //p')
 linker="$rust_sysroot/lib/rustlib/$rust_host/bin/rust-lld"
@@ -26,7 +31,7 @@ for arch in x86_64 arm64; do
     target_env=${target//-/_}
     env "CC_$target_env=clang" \
         "CARGO_TARGET_${target_env^^}_LINKER=$linker" \
-        "CARGO_ENCODED_RUSTFLAGS=${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$'\x1f'}--remap-path-prefix=$PWD=."$'\x1f'"--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"$'\x1f'"--remap-path-prefix=$rust_sysroot=/rust" \
+        "CARGO_ENCODED_RUSTFLAGS=${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$'\x1f'}--remap-path-prefix=$PWD=."$'\x1f'"--remap-path-prefix=$cargo_source_dir=/cargo"$'\x1f'"--remap-path-prefix=$rust_sysroot=/rust" \
         cargo build --locked --release --bins --target "$target" --target-dir target
 
     mkdir -p "dist/linux-$arch"

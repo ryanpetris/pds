@@ -1,27 +1,34 @@
-//! Exit statuses and output streams of the `pds` and `pdsd` binaries.
+//! Exit statuses and output streams of the `pds` and `pdsd` binaries, run with
+//! `HOME` and `XDG_CONFIG_HOME` both unset and both empty.
 
 use std::process::{Command, Output};
 
 use tempfile::TempDir;
 
-fn run(bin: &str, home: &TempDir, args: &[&str]) -> Output {
-    Command::new(bin)
-        .args(args)
-        .current_dir(home.path())
-        .env("HOME", home.path())
-        .env("XDG_CONFIG_HOME", home.path())
-        .env_remove("PDS_COMPLETE")
-        .output()
-        .unwrap()
-}
-
 fn check(bin: &str, args: &[&str], status: i32, stdout: bool) -> Output {
-    let home = TempDir::new().unwrap();
-    let output = run(bin, &home, args);
-    assert_eq!(output.status.code(), Some(status), "{args:?}: {output:?}");
-    assert_eq!(!output.stdout.is_empty(), stdout, "{args:?}: {output:?}");
-    assert_eq!(output.stderr.is_empty(), stdout, "{args:?}: {output:?}");
-    output
+    let mut last = None;
+    for empty in [false, true] {
+        let cwd = TempDir::new().unwrap();
+        let mut command = Command::new(bin);
+        command
+            .args(args)
+            .current_dir(cwd.path())
+            .env_remove("PDS_COMPLETE");
+        for name in ["HOME", "XDG_CONFIG_HOME"] {
+            if empty {
+                command.env(name, "");
+            } else {
+                command.env_remove(name);
+            }
+        }
+        let output = command.output().unwrap();
+        let context = format!("{args:?} empty={empty}: {output:?}");
+        assert_eq!(output.status.code(), Some(status), "{context}");
+        assert_eq!(!output.stdout.is_empty(), stdout, "{context}");
+        assert_eq!(output.stderr.is_empty(), stdout, "{context}");
+        last = Some(output);
+    }
+    last.unwrap()
 }
 
 #[test]
@@ -52,7 +59,11 @@ fn pds_statuses() {
         check(pds, args, 2, false);
     }
     let missing = check(pds, &["-c", "missing.yaml", "endpoint"], 1, false);
-    assert!(missing.stderr.starts_with(b"pds: "), "{missing:?}");
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.starts_with("pds: ") && stderr.contains("missing.yaml"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -69,6 +80,15 @@ fn pdsd_statuses() {
         check(pdsd, args, 2, false);
     }
     // Without a subcommand, pdsd starts the server, which fails on the config.
-    let missing = check(pdsd, &["--config", "missing.yaml"], 1, false);
-    assert!(missing.stderr.starts_with(b"pdsd: "), "{missing:?}");
+    let missing = check(
+        pdsd,
+        &["--config", "missing.yaml", "--ssh-dir", "."],
+        1,
+        false,
+    );
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.starts_with("pdsd: ") && stderr.contains("missing.yaml"),
+        "{stderr}"
+    );
 }
