@@ -279,10 +279,12 @@ class Compat(unittest.TestCase):
                          b"unknown.example:22\n")
 
     def test_endpoint_http_requires_a_port_but_not_ssh_fields(self):
-        config = self.config(endpoints=[dict(host="localhost", httpPort=8080)])
-        self.assertEqual(self.run_client("endpoint", "--http", config=config).stdout,
-                         b"http://localhost:8080\n")
-        self.run_client("endpoint", config=config, code=None)
+        for ssh in ({}, {"sshPort": 70000}):
+            with self.subTest(ssh=ssh):
+                config = self.config(endpoints=[dict(host="localhost", httpPort=8080, **ssh)])
+                self.assertEqual(self.run_client("endpoint", "--http", config=config).stdout,
+                                 b"http://localhost:8080\n")
+                self.run_client("endpoint", config=config, code=None)
         config = self.config(endpoints=[dict(host="localhost", sshPort=22)])
         self.run_client("endpoint", "--http", config=config, code=None)
 
@@ -351,6 +353,29 @@ class Compat(unittest.TestCase):
         write_config(role / "config.d" / "10-server.yaml", server.config)
         server.start(explicit_config=False, explicit_keys=False)
         self.assertIn("scripts/", self.names(config=self.config(server)))
+
+    def test_server_host_keys_without_home(self):
+        if self.reference:
+            self.skipTest("candidate host key discovery")
+        for home in (None, ""):
+            with self.subTest(home=home):
+                server = Server(self)
+                (server.root / ".ssh").symlink_to(server.ssh_dir, target_is_directory=True)
+                if home is None:
+                    del server.env["HOME"]
+                else:
+                    server.env["HOME"] = home
+                write_config(server.config_path, server.config)
+                result = subprocess.run([server.binary, "--config", str(server.config_path)],
+                                        env=server.env, cwd=server.root,
+                                        capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(b"set HOME or pass --ssh-dir", result.stderr)
+                for args in (["--help"], ["completion", "bash"]):
+                    subprocess.run([server.binary, *args], env=server.env, cwd=server.root,
+                                   check=True, capture_output=True, timeout=5)
+                server.start()
+                self.assertIn("scripts/", self.names(config=self.config(server)))
 
     def test_default_client_identity_is_discovered(self):
         server = self.server()
@@ -617,7 +642,9 @@ class Compat(unittest.TestCase):
 
     def test_anonymous_server_can_run_without_authorized_keys(self):
         server = self.server(anonymous=True, authorized=[])
-        self.assertIn("scripts/", self.names(config=self.config(server, identities=[])))
+        env = self.env.copy()
+        del env["HOME"]
+        self.assertIn("scripts/", self.names(config=self.config(server, identities=[]), env=env))
 
     def test_anonymous_is_disabled_by_default_and_unknown_key_is_rejected(self):
         server = Server(self)
@@ -895,8 +922,10 @@ class Compat(unittest.TestCase):
 
 
 class CandidateClientCompat(Compat):
-    def test_tilde_identity_requires_home(self):
+    def test_identity_selection_without_home(self):
         server = self.server()
+        discovery = self.config(server, identities=[])
+        explicit = self.config(server)
         config = self.config(server, identities=["~/.ssh/id_ed25519"])
         ssh_dir = self.root / ".ssh"
         ssh_dir.mkdir()
@@ -908,6 +937,9 @@ class CandidateClientCompat(Compat):
                     env.pop("HOME")
                 else:
                     env["HOME"] = home
+                denied = self.run_client("ls", config=discovery, env=env, code=None)
+                self.assertIn(b"SSH authentication rejected", denied.stderr)
+                self.assertIn(".self/", self.names("metrics", config=explicit, env=env))
                 result = self.run_client("ls", config=config, env=env, code=None)
                 self.assertIn(b"identity ~/.ssh/id_ed25519", result.stderr)
                 self.assertIn(b"HOME is not defined", result.stderr)

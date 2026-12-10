@@ -130,8 +130,10 @@ pub fn load_signers(dir: impl AsRef<Path>) -> Result<(Vec<PrivateKey>, Vec<Strin
     Ok((signers, skipped))
 }
 
-pub fn default_ssh_dir() -> PathBuf {
-    PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".ssh")
+pub fn default_ssh_dir() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(|home| Path::new(&home).join(".ssh"))
 }
 
 #[cfg(test)]

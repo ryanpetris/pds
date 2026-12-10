@@ -48,7 +48,10 @@ fn resolve_endpoints_with_override(cfg: &config::Client, override_: &str) -> Res
         .iter()
         .enumerate()
         .map(|(i, endpoint)| {
-            resolve_address(endpoint, false).with_context(|| format!("endpoint {}", i + 1))
+            endpoint
+                .ssh_port()
+                .and_then(|port| resolve_address(endpoint, port))
+                .with_context(|| format!("endpoint {}", i + 1))
         })
         .collect()
 }
@@ -62,18 +65,18 @@ fn resolve_http_urls_with_override(cfg: &config::Client, override_: &str) -> Res
     ensure!(!cfg.endpoints.is_empty(), "no endpoints are configured");
     let mut urls = Vec::new();
     for (i, endpoint) in cfg.endpoints.iter().enumerate() {
-        if !override_.is_empty() {
-            if !endpoint.matches_ssh_override(override_) {
-                continue;
-            }
-        } else if endpoint.http_port == 0 {
+        if !override_.is_empty() && !endpoint.matches_ssh_override(override_) {
             continue;
         }
-        urls.push(
-            resolve_address(endpoint, true)
-                .map(|address| format!("http://{address}"))
-                .with_context(|| format!("endpoint {}", i + 1))?,
-        );
+        let location = || format!("endpoint {}", i + 1);
+        let Some(port) = endpoint.http_port().with_context(location)? else {
+            if !override_.is_empty() {
+                bail!("endpoint {}: httpPort is not configured", i + 1);
+            }
+            continue;
+        };
+        let address = resolve_address(endpoint, port).with_context(location)?;
+        urls.push(format!("http://{address}"));
         if !override_.is_empty() {
             return Ok(urls);
         }
@@ -99,17 +102,8 @@ fn norm_host(host: &str) -> &str {
         .unwrap_or(host)
 }
 
-fn resolve_address(endpoint: &config::ClientEndpoint, http: bool) -> Result<String> {
+fn resolve_address(endpoint: &config::ClientEndpoint, port: u16) -> Result<String> {
     ensure!(!endpoint.host.trim().is_empty(), "host is not configured");
-    let (port, field) = if http {
-        (endpoint.http_port, "httpPort")
-    } else {
-        (endpoint.ssh_port, "sshPort")
-    };
-    ensure!(
-        (1..=65535).contains(&port),
-        "{field} must be between 1 and 65535"
-    );
     let host = norm_host(&endpoint.host);
     if host.contains(':') {
         Ok(format!("[{host}]:{port}"))
@@ -136,7 +130,10 @@ fn remote_path(parts: &[&str]) -> String {
 
 fn load_identities(paths: &[String]) -> Result<Vec<Arc<PrivateKey>>> {
     let signers = if paths.is_empty() {
-        keys::load_signers(keys::default_ssh_dir())?.0
+        let Some(dir) = keys::default_ssh_dir() else {
+            return Ok(Vec::new());
+        };
+        keys::load_signers(dir)?.0
     } else {
         paths
             .iter()

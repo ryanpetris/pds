@@ -177,9 +177,11 @@ ambiguous disconnect. If an upload's SFTP `CLOSE` reply is lost or times out, th
 may already have published the file. The client reports an unknown outcome, so check the
 destination before retrying.
 
-When `identities` is omitted, `pds` discovers keys from `~/.ssh/id_*`. Explicit
-`identities` entries equal to `~` or starting with `~/` require a nonempty `HOME` and
-expand against it; entries like `~other` are taken literally.
+When `identities` is omitted and `HOME` is nonempty, `pds` discovers keys from
+`~/.ssh/id_*`. When `HOME` is unset or empty, it skips key discovery and can still
+authenticate anonymously if the server allows it. Explicit `identities` entries equal to
+`~` or starting with `~/` require a nonempty `HOME` and expand against it. Entries like
+`~other` are taken literally.
 
 ### `pdsd` server: `pds/server/config.yaml`
 
@@ -223,8 +225,9 @@ marker is required because an interface name can also be a valid hostname.
 Tracking interface addresses requires the systemd unit to allow `AF_NETLINK` (the
 shipped `packaging/systemd/pds@.service` already does).
 
-Server host keys are read from `~/.ssh/id_*` (override the directory with
-`--ssh-dir`). Passphrase-protected keys are skipped with a warning.
+Server host keys are read from `~/.ssh/id_*` by default (override with `--ssh-dir`).
+When `HOME` is unset or empty, serving requires `--ssh-dir`. `pdsd` help and completions
+still work. Passphrase-protected keys are skipped with a warning.
 
 ## Usage
 

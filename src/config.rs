@@ -42,6 +42,20 @@ pub struct ClientEndpoint {
 }
 
 impl ClientEndpoint {
+    pub(crate) fn ssh_port(&self) -> Result<u16> {
+        u16::try_from(self.ssh_port)
+            .ok()
+            .filter(|&port| port != 0)
+            .context("sshPort must be between 1 and 65535")
+    }
+
+    pub(crate) fn http_port(&self) -> Result<Option<u16>> {
+        let port = u16::try_from(self.http_port)
+            .ok()
+            .context("httpPort must be 0 or between 1 and 65535")?;
+        Ok((port != 0).then_some(port))
+    }
+
     pub(crate) fn matches_ssh_override(&self, override_: &str) -> bool {
         let Ok((host, port)) = split_host_port(override_) else {
             return false;
@@ -92,14 +106,9 @@ impl Client {
                 !endpoint.host.trim().is_empty(),
                 "config: endpoints[{i}] has no host"
             );
-            ensure!(
-                (1..=65535).contains(&endpoint.ssh_port),
-                "config: endpoints[{i}] sshPort must be between 1 and 65535"
-            );
-            ensure!(
-                (0..=65535).contains(&endpoint.http_port),
-                "config: endpoints[{i}] httpPort must be 0 or between 1 and 65535"
-            );
+            let port_error = |error| anyhow::anyhow!("config: endpoints[{i}] {error}");
+            endpoint.ssh_port().map_err(port_error)?;
+            endpoint.http_port().map_err(port_error)?;
             let key = normalized_client_ssh_endpoint(endpoint);
             if let Some(previous) = seen.insert(key.clone(), i) {
                 bail!(
@@ -717,6 +726,12 @@ mod tests {
             };
             assert!(cfg.validate().is_err());
         }
+        let mut cfg = client();
+        cfg.endpoints[0].http_port = 65536;
+        assert_eq!(
+            cfg.validate().unwrap_err().to_string(),
+            "config: endpoints[0] httpPort must be 0 or between 1 and 65535"
+        );
         let mut cfg = client();
         cfg.trusted_keys.clear();
         assert!(cfg.validate().is_err());

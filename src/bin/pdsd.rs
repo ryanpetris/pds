@@ -16,9 +16,9 @@ struct Cli {
     /// Extra config file merged at highest precedence
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
-    /// Directory holding id_* host keys
-    #[arg(long, value_name = "DIR", default_value_os_t = keys::default_ssh_dir())]
-    ssh_dir: PathBuf,
+    /// Directory holding id_* host keys (defaults to $HOME/.ssh)
+    #[arg(long, value_name = "DIR")]
+    ssh_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -32,7 +32,7 @@ fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
         Some(Command::Completion(completion)) => write_completion(completion),
-        None => serve(cli.config.as_deref(), &cli.ssh_dir),
+        None => serve(cli.config.as_deref(), cli.ssh_dir),
     };
     if let Err(error) = result {
         eprintln!("pdsd: {error:#}");
@@ -57,9 +57,12 @@ fn write_completion(completion: Completion) -> Result<()> {
     Ok(())
 }
 
-fn serve(config: Option<&Path>, ssh_dir: &Path) -> Result<()> {
+fn serve(config: Option<&Path>, ssh_dir: Option<PathBuf>) -> Result<()> {
+    let ssh_dir = ssh_dir
+        .or_else(keys::default_ssh_dir)
+        .context("cannot locate host keys: set HOME or pass --ssh-dir")?;
     let cfg = config::load_server(config)?;
-    let (signers, skipped) = keys::load_signers(ssh_dir)
+    let (signers, skipped) = keys::load_signers(&ssh_dir)
         .with_context(|| format!("loading host keys from {}", ssh_dir.display()))?;
     for key in skipped {
         eprintln!("pdsd: skipping host key {key}");
