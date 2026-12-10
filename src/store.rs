@@ -58,8 +58,12 @@ pub struct FileInfo {
 }
 
 pub fn list(bucket: &Bucket, sub: &str) -> Result<Vec<FileInfo>> {
+    list_path(&safe_resolve(&bucket.path, sub)?)
+}
+
+pub(crate) fn list_path(path: &Path) -> Result<Vec<FileInfo>> {
     let mut entries = Vec::new();
-    for entry in fs::read_dir(safe_resolve(&bucket.path, sub)?)? {
+    for entry in fs::read_dir(path)? {
         let entry = entry?;
         if let Ok(metadata) = fs::symlink_metadata(entry.path()) {
             entries.push(FileInfo {
@@ -131,7 +135,7 @@ impl Committer {
             unique_name(
                 &dir,
                 &pusher.bucket.extension,
-                &chrono::Utc::now().format("%Y%m%d%H%M%S").to_string(),
+                &jiff::Timestamp::now().strftime("%Y%m%d%H%M%S").to_string(),
             )?
         } else {
             latest.clone()
@@ -178,16 +182,17 @@ impl Pusher {
         })
     }
 
-    pub fn write_at(&mut self, data: &[u8], offset: i64) -> Result<usize> {
+    pub fn write_at(&mut self, data: &[u8], offset: u64) -> Result<usize> {
         let result = (|| {
-            let offset = u64::try_from(offset).context("negative write offset")?;
             let end = offset
                 .checked_add(data.len() as u64)
                 .context("write offset overflow")?;
             ensure!(end <= MAX_PUSH, "upload exceeds {MAX_PUSH} bytes");
-            self.temp.as_file_mut().seek(SeekFrom::Start(offset))?;
-            self.temp.as_file_mut().write_all(data)?;
-            self.size = self.size.max(end);
+            if !data.is_empty() {
+                self.temp.as_file_mut().seek(SeekFrom::Start(offset))?;
+                self.temp.as_file_mut().write_all(data)?;
+                self.size = self.size.max(end);
+            }
             Ok(data.len())
         })();
         if let Err(ref error) = result {
@@ -277,8 +282,9 @@ mod tests {
         let committer = Committer::new();
         let data = b"a: 1\r\n# untouched formatting\r\n";
         let name = commit(&committer, &bucket, "web01", data).unwrap();
-        assert!(name.ends_with(".yaml"));
-        assert!(name[..14].bytes().all(|byte| byte.is_ascii_digit()));
+        let stamp = name.strip_suffix(".yaml").unwrap();
+        assert_eq!(stamp.len(), 14);
+        assert!(stamp.bytes().all(|byte| byte.is_ascii_digit()));
         assert_eq!(
             fs::read_link(dir.path().join("web01/latest.yaml")).unwrap(),
             Path::new(&name)
@@ -347,7 +353,7 @@ mod tests {
             validator: Validator::None,
             ..bucket(dir.path())
         };
-        for offset in [-1, MAX_PUSH as i64, i64::MAX] {
+        for offset in [MAX_PUSH, 1 << 63, u64::MAX] {
             let mut pusher = Pusher::new(&bucket, "").unwrap();
             assert!(pusher.write_at(b"x", offset).is_err());
             pusher.write_at(b"okay", 0).unwrap();
@@ -355,7 +361,7 @@ mod tests {
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
         }
         let mut pusher = Pusher::new(&bucket, "").unwrap();
-        pusher.write_at(b"x", MAX_PUSH as i64 - 1).unwrap();
+        pusher.write_at(b"x", MAX_PUSH - 1).unwrap();
         pusher.finish(&Committer::new()).unwrap();
         assert_eq!(stat(&bucket, "latest.bin").unwrap().len(), MAX_PUSH);
         fs::remove_file(dir.path().join("latest.bin")).unwrap();

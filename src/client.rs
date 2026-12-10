@@ -3,7 +3,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::net::{Shutdown, TcpStream};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -11,11 +11,11 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail, ensure};
-use russh::client::{self, Handle};
+use russh::client::{self, AuthResult, Handle};
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{ChannelMsg, Disconnect};
 use russh_sftp::client::{RawSftpSession, error::Error as SftpError};
-use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
+use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode};
 use tokio::net::TcpStream as AsyncTcpStream;
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::{Instant, timeout_at};
@@ -169,16 +169,8 @@ fn load_identities(paths: &[String]) -> Result<Vec<Arc<PrivateKey>>> {
             .iter()
             .map(|path| {
                 let path = expand_home(path);
-                russh::keys::load_secret_key(&path, None)
+                keys::load_private_key(&path)
                     .with_context(|| format!("identity {}", path.display()))
-                    .and_then(|key| {
-                        ensure!(
-                            !key.is_encrypted(),
-                            "identity {}: private key is passphrase protected",
-                            path.display()
-                        );
-                        Ok(key)
-                    })
             })
             .collect::<Result<Vec<_>>>()?
     };
@@ -197,11 +189,21 @@ fn expand_home(path: &str) -> PathBuf {
 }
 
 #[derive(Debug)]
-struct AuthenticationRejected;
+enum AuthenticationRejected {
+    Rejected,
+    PartialSuccess,
+    NoRemainingMethods,
+}
 
 impl std::fmt::Display for AuthenticationRejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SSH authentication rejected")
+        f.write_str(match self {
+            Self::Rejected => "SSH authentication rejected",
+            Self::PartialSuccess => "SSH server requires additional authentication",
+            Self::NoRemainingMethods => {
+                "SSH server rejected authentication before all keys were tried"
+            }
+        })
     }
 }
 
@@ -251,87 +253,16 @@ struct Connection {
     socket: Socket,
 }
 
-async fn dial_addresses<T, F>(
-    addresses: Vec<SocketAddr>,
-    deadline: Instant,
-    connect: impl Fn(SocketAddr) -> F,
-) -> io::Result<T>
-where
-    F: std::future::Future<Output = io::Result<T>>,
-{
-    let first = addresses
-        .first()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no addresses to connect to"))?;
-    let (primary, fallback): (Vec<_>, Vec<_>) = addresses
-        .iter()
-        .copied()
-        .partition(|address| address.is_ipv4() == first.is_ipv4());
-    let serial = async |addresses: Vec<SocketAddr>| {
-        let mut first_error = None;
-        for (i, address) in addresses.iter().enumerate() {
-            let now = Instant::now();
-            let remaining = deadline.saturating_duration_since(now);
-            if remaining.is_zero() {
-                first_error.get_or_insert_with(|| io::ErrorKind::TimedOut.into());
-                break;
-            }
-            // Go divides time within each family, reserving two seconds when available.
-            let timeout = (remaining / (addresses.len() - i) as u32)
-                .max(std::time::Duration::from_secs(2))
-                .min(remaining);
-            match timeout_at(now + timeout, connect(*address))
-                .await
-                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
-            {
-                Ok(stream) => return Ok(stream),
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
-            }
-        }
-        Err(first_error.unwrap())
-    };
-    if fallback.is_empty() {
-        return serial(primary).await;
-    }
-    let primary = serial(primary);
-    tokio::pin!(primary);
-    // Go's dialer gives the first address family a 300 ms head start.
-    tokio::select! {
-        result = &mut primary => return match result {
-            Ok(stream) => Ok(stream),
-            Err(error) => serial(fallback).await.map_err(|_| error),
-        },
-        _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
-    }
-    let fallback = serial(fallback);
-    tokio::pin!(fallback);
-    tokio::select! {
-        result = &mut primary => match result {
-            Ok(stream) => Ok(stream),
-            Err(error) => fallback.await.map_err(|_| error),
-        },
-        result = &mut fallback => match result {
-            Ok(stream) => Ok(stream),
-            Err(_) => primary.await,
-        },
-    }
-}
-
-async fn dial_tcp(endpoint: &str, deadline: Instant) -> io::Result<AsyncTcpStream> {
-    let addresses = tokio::net::lookup_host(endpoint).await?.collect();
-    dial_addresses(addresses, deadline, AsyncTcpStream::connect).await
-}
-
 async fn dial_connection(
     endpoint: &str,
-    deadline: Instant,
     signers: &[Arc<PrivateKey>],
     trusted: Arc<keys::TrustedSet>,
     rejected: Arc<Mutex<Option<String>>>,
     username: &str,
 ) -> Result<Connection> {
-    let stream = dial_tcp(endpoint, deadline).await.context("TCP dial")?;
+    let stream = AsyncTcpStream::connect(endpoint)
+        .await
+        .context("TCP dial")?;
     let stream = stream.into_std()?;
     let socket = Socket(stream.try_clone()?);
     let stream = AsyncTcpStream::from_std(stream)?;
@@ -340,32 +271,50 @@ async fn dial_connection(
     let mut ssh = client::connect_stream(Arc::new(cfg), stream, HostKeyCheck { trusted, rejected })
         .await
         .context("SSH handshake")?;
-    let mut authenticated = ssh.authenticate_none(username).await?.success();
-    if !authenticated && ssh.is_closed() {
-        (&mut ssh).await.context("SSH authentication transport")?;
-        bail!("SSH transport closed during authentication");
-    }
-    for signer in signers {
-        if authenticated {
-            break;
-        }
-        let hash = if signer.algorithm().is_rsa() {
-            ssh.best_supported_rsa_hash().await?.flatten()
+    let mut signers = signers.iter().peekable();
+    loop {
+        let result = if let Some(signer) = signers.next() {
+            let hash = if signer.algorithm().is_rsa() {
+                ssh.best_supported_rsa_hash().await?.flatten()
+            } else {
+                None
+            };
+            ssh.authenticate_publickey(username, PrivateKeyWithHashAlg::new(signer.clone(), hash))
+                .await
+                .context("SSH public key authentication")?
         } else {
-            None
+            ssh.authenticate_none(username)
+                .await
+                .context("SSH anonymous authentication")?
         };
-        authenticated = ssh
-            .authenticate_publickey(username, PrivateKeyWithHashAlg::new(signer.clone(), hash))
-            .await
-            .context("SSH public key authentication")?
-            .success();
-        if !authenticated && ssh.is_closed() {
-            (&mut ssh).await.context("SSH authentication transport")?;
-            bail!("SSH transport closed during authentication");
+        let AuthResult::Failure {
+            remaining_methods,
+            partial_success,
+        } = result
+        else {
+            break;
+        };
+        if partial_success {
+            return Err(AuthenticationRejected::PartialSuccess.into());
         }
-    }
-    if !authenticated {
-        return Err(AuthenticationRejected.into());
+        let last_attempt = signers.peek().is_none();
+        if remaining_methods.is_empty() {
+            // Russh also reports an empty method list when the transport closes.
+            // Only NoAuthMethod confirms the server sent an explicit rejection.
+            match (&mut ssh).await {
+                Err(russh::Error::NoAuthMethod) if last_attempt => {}
+                Err(russh::Error::NoAuthMethod) => {
+                    return Err(AuthenticationRejected::NoRemainingMethods.into());
+                }
+                result => {
+                    result.context("SSH authentication transport")?;
+                    bail!("SSH transport closed during authentication");
+                }
+            }
+        }
+        if last_attempt {
+            return Err(AuthenticationRejected::Rejected.into());
+        }
     }
     let mut channel = ssh
         .channel_open_session()
@@ -412,13 +361,14 @@ impl Client {
         let mut errors = Vec::new();
         for endpoint in endpoints {
             let rejected = Arc::new(Mutex::new(None));
+            let deadline = Instant::now()
+                .checked_add(cfg.effective_dial_timeout())
+                .context("dialTimeout is too large")?;
             let result = runtime.block_on(async {
-                let deadline = Instant::now() + cfg.effective_dial_timeout();
                 timeout_at(deadline, async {
                     if !signers.is_empty() {
                         match dial_connection(
                             &endpoint,
-                            deadline,
                             &signers,
                             trusted.clone(),
                             rejected.clone(),
@@ -427,19 +377,16 @@ impl Client {
                         .await
                         {
                             Ok(connection) => return Ok(connection),
-                            Err(error) if error.is::<AuthenticationRejected>() => {}
+                            Err(error)
+                                if matches!(
+                                    error.downcast_ref::<AuthenticationRejected>(),
+                                    Some(AuthenticationRejected::Rejected)
+                                ) => {}
                             Err(error) => return Err(error),
                         }
                     }
-                    dial_connection(
-                        &endpoint,
-                        deadline,
-                        &[],
-                        trusted.clone(),
-                        rejected.clone(),
-                        config::ANONYMOUS_USER,
-                    )
-                    .await
+                    dial_connection(&endpoint, &[], trusted.clone(), rejected.clone(), &username)
+                        .await
                 })
                 .await
                 .context("endpoint deadline exceeded")?
@@ -489,7 +436,7 @@ impl Client {
         })
     }
 
-    async fn copy_from(&self, handle: &str, out: &mut dyn Write) -> Result<()> {
+    async fn copy_from(&self, handle: &SftpHandle, out: &mut dyn Write) -> Result<()> {
         let mut offset = 0;
         loop {
             match self.connection.sftp.read(handle, offset, 32768).await {

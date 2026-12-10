@@ -34,9 +34,9 @@ sshListen: ":2222"
 # MUST reference a mode:ro bucket, or pdsd exits at startup.
 execBucket: scripts
 
-# Allow unauthenticated clients (no SSH key) to connect read-only: they can read
-# any bucket but cannot push, and have no .self host directory. Such clients must
-# connect as SSH user "anonymous" (pds does this with `anonymous: true`). Default
+# Allow keyless read-only access via SSH `none` auth: clients can read any
+# bucket, cannot push, and have no host identity or .self directory. pdsd
+# ignores the SSH username (pds sends $USER or pds in both modes). Default
 # false. When true, authorizedKeys becomes optional.
 allowAnonymous: false
 

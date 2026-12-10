@@ -11,311 +11,6 @@ use std::thread;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-struct PendingDial<'a>(&'a AtomicUsize);
-
-impl Drop for PendingDial<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn alternate_family_connects_after_300ms_and_cancels_stalled_dial() {
-    for addresses in [
-        ["[2001:db8::1]:22", "[2001:db8::2]:22", "192.0.2.1:22"],
-        ["192.0.2.1:22", "192.0.2.2:22", "[2001:db8::1]:22"],
-    ] {
-        let addresses: Vec<SocketAddr> = addresses.map(|a| a.parse().unwrap()).into();
-        let attempts = Mutex::new(Vec::new());
-        let active = AtomicUsize::new(0);
-        let start = Instant::now();
-        let deadline = start + Duration::from_secs(1);
-        let connected = timeout_at(
-            deadline,
-            dial_addresses(addresses.clone(), deadline, |address| {
-                let attempts = &attempts;
-                let active = &active;
-                let primary = addresses[0];
-                async move {
-                    attempts.lock().unwrap().push(address);
-                    if address == primary {
-                        active.fetch_add(1, Ordering::SeqCst);
-                        let _pending = PendingDial(active);
-                        std::future::pending::<()>().await;
-                    }
-                    Ok(address)
-                }
-            }),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(connected, addresses[2]);
-        assert_eq!(start.elapsed(), Duration::from_millis(300));
-        assert_eq!(*attempts.lock().unwrap(), [addresses[0], addresses[2]]);
-        assert_eq!(active.load(Ordering::SeqCst), 0);
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn serial_dial_splits_deadline_with_two_second_minimum() {
-    for addresses in [
-        ["192.0.2.1:22", "192.0.2.2:22"],
-        ["[2001:db8::1]:22", "[2001:db8::2]:22"],
-    ] {
-        let addresses: Vec<SocketAddr> = addresses.map(|a| a.parse().unwrap()).into();
-        for (budget, first_timeout) in [(10, 5), (3, 2)] {
-            let attempts = Mutex::new(Vec::new());
-            let active = AtomicUsize::new(0);
-            let start = Instant::now();
-            let connected = dial_addresses(
-                addresses.clone(),
-                start + Duration::from_secs(budget),
-                |address| {
-                    let attempts = &attempts;
-                    let active = &active;
-                    let first = addresses[0];
-                    async move {
-                        attempts.lock().unwrap().push((address, start.elapsed()));
-                        if address == first {
-                            active.fetch_add(1, Ordering::SeqCst);
-                            let _pending = PendingDial(active);
-                            std::future::pending::<()>().await;
-                        }
-                        assert_eq!(active.load(Ordering::SeqCst), 0);
-                        Ok(address)
-                    }
-                },
-            )
-            .await
-            .unwrap();
-            assert_eq!(connected, addresses[1]);
-            assert_eq!(start.elapsed(), Duration::from_secs(first_timeout));
-            assert_eq!(
-                *attempts.lock().unwrap(),
-                [
-                    (addresses[0], Duration::ZERO),
-                    (addresses[1], Duration::from_secs(first_timeout)),
-                ]
-            );
-        }
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn alternate_family_splits_time_remaining_after_head_start() {
-    let addresses: Vec<SocketAddr> = ["[2001:db8::1]:22", "192.0.2.1:22", "192.0.2.2:22"]
-        .map(|a| a.parse().unwrap())
-        .into();
-    let attempts = Mutex::new(Vec::new());
-    let active = AtomicUsize::new(0);
-    let start = Instant::now();
-    let connected = dial_addresses(
-        addresses.clone(),
-        start + Duration::from_millis(10_300),
-        |address| {
-            let attempts = &attempts;
-            let active = &active;
-            let winner = addresses[2];
-            async move {
-                attempts.lock().unwrap().push((address, start.elapsed()));
-                if address != winner {
-                    active.fetch_add(1, Ordering::SeqCst);
-                    let _pending = PendingDial(active);
-                    std::future::pending::<()>().await;
-                }
-                Ok(address)
-            }
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(connected, addresses[2]);
-    assert_eq!(active.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        *attempts.lock().unwrap(),
-        [
-            (addresses[0], Duration::ZERO),
-            (addresses[1], Duration::from_millis(300)),
-            (addresses[2], Duration::from_millis(5_300)),
-        ]
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn serial_dial_recalculates_time_after_an_early_failure() {
-    let addresses: Vec<SocketAddr> = ["192.0.2.1:22", "192.0.2.2:22", "192.0.2.3:22"]
-        .map(|a| a.parse().unwrap())
-        .into();
-    let attempts = Mutex::new(Vec::new());
-    let start = Instant::now();
-    let connected = dial_addresses(
-        addresses.clone(),
-        start + Duration::from_secs(12),
-        |address| {
-            let attempts = &attempts;
-            let addresses = &addresses;
-            async move {
-                attempts.lock().unwrap().push((address, start.elapsed()));
-                if address == addresses[0] {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    return Err(io::ErrorKind::ConnectionRefused.into());
-                }
-                if address == addresses[1] {
-                    std::future::pending::<()>().await;
-                }
-                Ok(address)
-            }
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(connected, addresses[2]);
-    assert_eq!(
-        *attempts.lock().unwrap(),
-        [
-            (addresses[0], Duration::ZERO),
-            (addresses[1], Duration::from_secs(2)),
-            (addresses[2], Duration::from_secs(7)),
-        ]
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn serial_dial_caps_minimum_at_deadline_and_skips_expired_attempts() {
-    let addresses: Vec<SocketAddr> = ["192.0.2.1:22", "192.0.2.2:22", "192.0.2.3:22"]
-        .map(|a| a.parse().unwrap())
-        .into();
-    for (budget, expected_attempts) in [(0, 0), (1, 1), (3, 2)] {
-        let attempts = AtomicUsize::new(0);
-        let active = AtomicUsize::new(0);
-        let start = Instant::now();
-        let error = dial_addresses(
-            addresses.clone(),
-            start + Duration::from_secs(budget),
-            |_| async {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                active.fetch_add(1, Ordering::SeqCst);
-                let _pending = PendingDial(&active);
-                std::future::pending::<io::Result<()>>().await
-            },
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert_eq!(start.elapsed(), Duration::from_secs(budget));
-        assert_eq!(attempts.load(Ordering::SeqCst), expected_attempts);
-        assert_eq!(active.load(Ordering::SeqCst), 0);
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn family_dial_preserves_order_and_starts_fallback_on_primary_failure() {
-    let addresses: Vec<SocketAddr> = ["[2001:db8::1]:22", "192.0.2.1:22", "[2001:db8::2]:22"]
-        .map(|a| a.parse().unwrap())
-        .into();
-    for winner in [addresses[2], addresses[1]] {
-        let attempts = Mutex::new(Vec::new());
-        let start = Instant::now();
-        let connected = dial_addresses(
-            addresses.clone(),
-            start + Duration::from_secs(10),
-            |address| {
-                attempts.lock().unwrap().push(address);
-                std::future::ready(if address == winner {
-                    Ok(address)
-                } else {
-                    Err(io::Error::from(io::ErrorKind::ConnectionRefused))
-                })
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(connected, winner);
-        let mut expected = vec![addresses[0], addresses[2]];
-        if winner == addresses[1] {
-            expected.push(addresses[1]);
-        }
-        assert_eq!(*attempts.lock().unwrap(), expected);
-        assert_eq!(start.elapsed(), Duration::ZERO);
-    }
-    let error = dial_addresses(
-        addresses.clone(),
-        Instant::now() + Duration::from_secs(10),
-        |address| std::future::ready(Err::<(), _>(io::Error::other(address.to_string()))),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(error.to_string(), addresses[0].to_string());
-}
-
-#[tokio::test(start_paused = true)]
-async fn failed_fallback_leaves_primary_running_and_deadline_bounds_both() {
-    let addresses: Vec<SocketAddr> = ["[2001:db8::1]:22", "192.0.2.1:22"]
-        .map(|a| a.parse().unwrap())
-        .into();
-    let start = Instant::now();
-    let connected = dial_addresses(
-        addresses.clone(),
-        start + Duration::from_secs(10),
-        |address| async move {
-            if address.is_ipv4() {
-                return Err(io::Error::from(io::ErrorKind::ConnectionRefused));
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            Ok(address)
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(connected, addresses[0]);
-    assert_eq!(start.elapsed(), Duration::from_millis(500));
-
-    for millis in [100, 400] {
-        let attempts = Mutex::new(Vec::new());
-        let active = AtomicUsize::new(0);
-        let start = Instant::now();
-        let error = dial_addresses(
-            addresses.clone(),
-            start + Duration::from_millis(millis),
-            |address| {
-                attempts.lock().unwrap().push(address);
-                let active = &active;
-                async move {
-                    active.fetch_add(1, Ordering::SeqCst);
-                    let _pending = PendingDial(active);
-                    std::future::pending::<io::Result<()>>().await
-                }
-            },
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert_eq!(start.elapsed(), Duration::from_millis(millis));
-        assert_eq!(active.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            attempts.lock().unwrap().len(),
-            if millis < 300 { 1 } else { 2 }
-        );
-    }
-}
-
-#[tokio::test]
-async fn tcp_dial_resolves_hostname_and_connects_to_ipv4_listener() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let stream = timeout_at(
-        deadline,
-        dial_tcp(&format!("localhost:{}", address.port()), deadline),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(stream.peer_addr().unwrap(), address);
-    listener.accept().await.unwrap();
-}
-
 fn private_key() -> PrivateKey {
     PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()
 }
@@ -348,7 +43,7 @@ fn cfg(servers: &[&TestServer]) -> config::Client {
             .iter()
             .map(|server| server.key.public_key().to_openssh().unwrap())
             .collect(),
-        dial_timeout: Some(config::GoDuration(2_000_000_000)),
+        dial_timeout: Some(Duration::from_secs(2)),
     }
 }
 
@@ -363,7 +58,7 @@ fn write_key(path: &std::path::Path, key: &PrivateKey) {
 }
 
 #[test]
-fn endpoint_resolution_matches_go() {
+fn endpoint_resolution_validates_only_requested_addresses() {
     let config = config::Client {
         endpoints: vec![
             config::ClientEndpoint {
@@ -457,10 +152,18 @@ enum Mode {
     StallInit,
     DropAuth,
     RejectAuth,
+    PartialAuth,
+    NoAuthMethods,
     DropOpen,
     RejectClose,
     RejectWrite,
     SlowFallback,
+}
+
+#[derive(Debug, PartialEq)]
+enum AuthAttempt {
+    Key(String, russh::keys::ssh_key::public::KeyData),
+    None(String),
 }
 
 struct State {
@@ -470,7 +173,7 @@ struct State {
     opens: Mutex<Vec<String>>,
     closes: AtomicUsize,
     writes: Mutex<Vec<(u64, Vec<u8>)>>,
-    users: Mutex<Vec<String>>,
+    auth: Mutex<Vec<AuthAttempt>>,
     accepted_key: russh::keys::PublicKey,
     anonymous: bool,
 }
@@ -502,7 +205,7 @@ impl TestServer {
             opens: Mutex::new(Vec::new()),
             closes: AtomicUsize::new(0),
             writes: Mutex::new(Vec::new()),
-            users: Mutex::new(Vec::new()),
+            auth: Mutex::new(Vec::new()),
             accepted_key,
             anonymous,
         });
@@ -563,18 +266,16 @@ struct Ssh {
 impl server::Handler for Ssh {
     type Error = russh::Error;
     async fn auth_none(&mut self, user: &str) -> Result<server::Auth, Self::Error> {
-        self.state.users.lock().unwrap().push(user.into());
+        self.state
+            .auth
+            .lock()
+            .unwrap()
+            .push(AuthAttempt::None(user.into()));
         if self.state.mode == Mode::SlowFallback {
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
-        if self.state.mode == Mode::DropAuth {
-            return Err(russh::Error::Disconnect);
-        }
         Ok(
-            if self.state.mode != Mode::RejectAuth
-                && self.state.anonymous
-                && user == config::ANONYMOUS_USER
-            {
+            if self.state.mode != Mode::RejectAuth && self.state.anonymous {
                 server::Auth::Accept
             } else {
                 server::Auth::reject()
@@ -583,12 +284,34 @@ impl server::Handler for Ssh {
     }
     async fn auth_publickey(
         &mut self,
-        _: &str,
+        user: &str,
         key: server::VerifiedPublicKey<'_>,
     ) -> Result<server::Auth, Self::Error> {
+        self.state.auth.lock().unwrap().push(AuthAttempt::Key(
+            user.into(),
+            key.public_key.key_data().clone(),
+        ));
+        if self.state.mode == Mode::DropAuth {
+            return Err(russh::Error::Disconnect);
+        }
+        if self.state.mode == Mode::PartialAuth {
+            return Ok(server::Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: true,
+            });
+        }
+        if self.state.mode == Mode::NoAuthMethods {
+            return Ok(server::Auth::Reject {
+                proceed_with_methods: Some(russh::MethodSet::empty()),
+                partial_success: false,
+            });
+        }
+        if self.state.mode == Mode::SlowFallback {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
         Ok(
             if !matches!(self.state.mode, Mode::RejectAuth | Mode::SlowFallback)
-                && &self.state.accepted_key == key.public_key
+                && self.state.accepted_key.key_data() == key.public_key.key_data()
             {
                 server::Auth::Accept
             } else {
@@ -642,6 +365,9 @@ struct Sftp {
     ssh: server::Handle,
 }
 
+const FILE_HANDLE: &[u8] = b"file\0\xff";
+const DIR_HANDLE: &[u8] = b"dir\0\xfe";
+
 fn status(id: u32) -> Status {
     Status {
         id,
@@ -683,10 +409,17 @@ impl russh_sftp::server::Handler for Sftp {
         }
         Ok(FileHandle {
             id,
-            handle: "file".into(),
+            handle: FILE_HANDLE.into(),
         })
     }
-    async fn read(&mut self, id: u32, _: String, offset: u64, _: u32) -> Result<Data, Self::Error> {
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        offset: u64,
+        _: u32,
+    ) -> Result<Data, Self::Error> {
+        assert_eq!(handle.as_bytes(), FILE_HANDLE);
         if offset == 0 {
             Ok(Data {
                 id,
@@ -699,17 +432,19 @@ impl russh_sftp::server::Handler for Sftp {
     async fn write(
         &mut self,
         id: u32,
-        _: String,
+        handle: SftpHandle,
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
+        assert_eq!(handle.as_bytes(), FILE_HANDLE);
         if self.state.mode == Mode::RejectWrite {
             return Err(StatusCode::Failure.with_message("write failed"));
         }
         self.state.writes.lock().unwrap().push((offset, data));
         Ok(status(id))
     }
-    async fn close(&mut self, id: u32, _: String) -> Result<Status, Self::Error> {
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
+        assert!([FILE_HANDLE, DIR_HANDLE].contains(&handle.as_bytes()));
         self.state.closes.fetch_add(1, Ordering::SeqCst);
         if self.state.mode == Mode::RejectClose {
             return Err(StatusCode::Failure.with_message("validation rejected"));
@@ -720,10 +455,11 @@ impl russh_sftp::server::Handler for Sftp {
         self.batch = 0;
         Ok(FileHandle {
             id,
-            handle: "dir".into(),
+            handle: DIR_HANDLE.into(),
         })
     }
-    async fn readdir(&mut self, id: u32, _: String) -> Result<Name, Self::Error> {
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
+        assert_eq!(handle.as_bytes(), DIR_HANDLE);
         self.batch += 1;
         let filename = match self.batch {
             1 => "first",
@@ -753,6 +489,19 @@ fn wait_until(check: impl Fn() -> bool) {
 }
 
 #[test]
+fn dial_resolves_hostname() {
+    let server = TestServer::new(Mode::Good, None);
+    let mut config = cfg(&[&server]);
+    config.endpoints[0].host = "localhost".into();
+    Client::dial(&config).unwrap().close().unwrap();
+    assert_eq!(server.state.accepts.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        &server.state.auth.lock().unwrap()[..],
+        [AuthAttempt::Key(..)]
+    ));
+}
+
+#[test]
 fn startup_failures_fail_over_and_timeout_closes_socket() {
     let healthy = TestServer::new(Mode::Good, None);
     for mode in [
@@ -765,7 +514,7 @@ fn startup_failures_fail_over_and_timeout_closes_socket() {
         let first = TestServer::new(mode, None);
         let mut config = cfg(&[&first, &healthy]);
         // SlowFallback fits separate connection budgets, but not one shared deadline.
-        config.dial_timeout = Some(config::GoDuration(1_000_000_000));
+        config.dial_timeout = Some(Duration::from_secs(1));
         let started = std::time::Instant::now();
         let client = Client::dial(&config).unwrap();
         assert!(started.elapsed() < Duration::from_secs(3));
@@ -778,6 +527,13 @@ fn startup_failures_fail_over_and_timeout_closes_socket() {
         assert_eq!(client.endpoint(), healthy.address);
         if mode == Mode::SlowFallback {
             assert_eq!(first.state.accepts.load(Ordering::SeqCst), 2);
+        }
+        if mode == Mode::DropAuth {
+            assert_eq!(first.state.accepts.load(Ordering::SeqCst), 1);
+            assert!(matches!(
+                &first.state.auth.lock().unwrap()[..],
+                [AuthAttempt::Key(..)]
+            ));
         }
         client.close().unwrap();
         wait_until(|| {
@@ -799,7 +555,7 @@ fn startup_failures_fail_over_and_timeout_closes_socket() {
     });
     let mut config = cfg(&[&healthy]);
     config.endpoints.insert(0, endpoint(&address));
-    config.dial_timeout = Some(config::GoDuration(1_000_000_000));
+    config.dial_timeout = Some(Duration::from_secs(1));
     let started = std::time::Instant::now();
     let client = Client::dial(&config).unwrap();
     assert_eq!(client.endpoint(), healthy.address);
@@ -823,6 +579,8 @@ fn trust_and_authentication_failures_are_terminal() {
         "{error:#}"
     );
     assert_eq!(healthy.state.accepts.load(Ordering::SeqCst), 0);
+    assert_eq!(first.state.accepts.load(Ordering::SeqCst), 1);
+    assert!(first.state.auth.lock().unwrap().is_empty());
     let first = TestServer::new(Mode::RejectAuth, None);
     let error = Client::dial(&cfg(&[&first, &healthy])).err().unwrap();
     assert!(error.is::<AuthenticationRejected>(), "{error:#}");
@@ -844,6 +602,39 @@ fn trust_and_authentication_failures_are_terminal() {
 }
 
 #[test]
+fn anonymous_fallback_requires_explicit_rejection_of_every_key() {
+    let healthy = TestServer::new(Mode::Good, None);
+    for mode in [Mode::PartialAuth, Mode::NoAuthMethods] {
+        let first = TestServer::new(mode, None);
+        let mut config = cfg(&[&first, &healthy]);
+        config.identities.push(config.identities[0].clone());
+        let error = Client::dial(&config).err().unwrap();
+        let rejected = error.downcast_ref::<AuthenticationRejected>().unwrap();
+        assert!(matches!(
+            (mode, rejected),
+            (Mode::PartialAuth, AuthenticationRejected::PartialSuccess)
+                | (
+                    Mode::NoAuthMethods,
+                    AuthenticationRejected::NoRemainingMethods
+                )
+        ));
+        assert_eq!(first.state.accepts.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            &first.state.auth.lock().unwrap()[..],
+            [AuthAttempt::Key(..)]
+        ));
+        assert_eq!(healthy.state.accepts.load(Ordering::SeqCst), 0);
+    }
+    let first = TestServer::new(Mode::NoAuthMethods, None);
+    Client::dial(&cfg(&[&first])).unwrap().close().unwrap();
+    assert_eq!(first.state.accepts.load(Ordering::SeqCst), 2);
+    assert!(matches!(
+        &first.state.auth.lock().unwrap()[..],
+        [AuthAttempt::Key(..), AuthAttempt::None(_)]
+    ));
+}
+
+#[test]
 fn identities_and_fresh_anonymous_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let bad = private_key();
@@ -851,6 +642,12 @@ fn identities_and_fresh_anonymous_fallback() {
     for (name, key) in [("bad", &bad), ("good", &good)] {
         write_key(&dir.path().join(name), key);
     }
+    let username = env::var("USER")
+        .ok()
+        .filter(|user| !user.is_empty())
+        .unwrap_or_else(|| "pds".into());
+    let key_attempt =
+        |key: &PrivateKey| AuthAttempt::Key(username.clone(), key.public_key().key_data().clone());
     let server = TestServer::new(Mode::Good, Some(good.public_key().clone()));
     let mut config = cfg(&[&server]);
     config.identities = vec![
@@ -859,14 +656,18 @@ fn identities_and_fresh_anonymous_fallback() {
     ];
     Client::dial(&config).unwrap().close().unwrap();
     assert_eq!(server.state.accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *server.state.auth.lock().unwrap(),
+        [key_attempt(&bad), key_attempt(&good)]
+    );
     let server = TestServer::new(Mode::Good, None);
     let mut config = cfg(&[&server]);
     config.identities = vec![dir.path().join("bad").to_str().unwrap().into()];
     Client::dial(&config).unwrap().close().unwrap();
     assert_eq!(server.state.accepts.load(Ordering::SeqCst), 2);
     assert_eq!(
-        server.state.users.lock().unwrap().last().unwrap(),
-        config::ANONYMOUS_USER
+        *server.state.auth.lock().unwrap(),
+        [key_attempt(&bad), AuthAttempt::None(username)]
     );
     config.identities = vec![dir.path().join("missing").to_str().unwrap().into()];
     assert!(format!("{:#}", Client::dial(&config).err().unwrap()).contains("identity"));
@@ -1006,7 +807,7 @@ impl NativeServer {
         let address = listener.local_addr().unwrap().to_string();
         let config = serde_json::from_value(serde_json::json!({
             "sshListen": address, "allowAnonymous": true, "execBucket": "scripts",
-            "authorizedKeys": [{"host": "node-a", "keys": [format!("no-pty {} comment", identity.public_key().to_openssh().unwrap())]}],
+            "authorizedKeys": [{"host": "node-a", "keys": [format!("{} comment", identity.public_key().to_openssh().unwrap())]}],
             "buckets": {
                 "scripts": {"path": path.join("scripts")},
                 "raw": {"path": path.join("raw"), "mode": "rw", "extension": "bin", "validator": "none"},
@@ -1033,11 +834,11 @@ impl NativeServer {
         let config = config::Client {
             endpoints: vec![endpoint(&address)],
             trusted_keys: vec![format!(
-                "command=\"echo hello\",no-pty {} comment",
+                "{} comment",
                 host.public_key().to_openssh().unwrap()
             )],
             identities: vec![path.join("identity").to_str().unwrap().into()],
-            dial_timeout: Some(config::GoDuration(2_000_000_000)),
+            dial_timeout: Some(Duration::from_secs(2)),
         };
         Self {
             root,

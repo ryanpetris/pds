@@ -3,14 +3,14 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use russh::keys::ssh_key::public::KeyData;
 pub use russh::keys::{Algorithm, Certificate, PrivateKey, PublicKey};
-use russh::keys::{PublicKeyBase64, decode_secret_key};
 
 use crate::config::ClientEntry;
 
-pub type TrustedSet = HashSet<Vec<u8>>;
-pub type ClientHostMap = HashMap<Vec<u8>, String>;
+pub type TrustedSet = HashSet<KeyData>;
+pub type ClientHostMap = HashMap<KeyData, String>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AuthIdentity {
@@ -41,55 +41,21 @@ impl AuthorizedKey {
 }
 
 pub fn parse_authorized_key(input: &str) -> Result<AuthorizedKey> {
-    for line in input
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-    {
-        let Some((first, rest)) = take_field(line) else {
-            continue;
-        };
-        let mut candidates = vec![(first, rest)];
-        if let Some((kind, rest)) = take_field(rest) {
-            candidates.push((kind, rest));
+    let mut lines = input.lines();
+    let line = lines.next().unwrap_or_default();
+    ensure!(
+        lines.next().is_none() && !line.contains('\r'),
+        "expected a single-line SSH key"
+    );
+    let line = line.trim();
+    match PublicKey::from_openssh(line) {
+        Ok(key) if !matches!(key.algorithm(), Algorithm::Other(_)) => {
+            Ok(AuthorizedKey::Public(key))
         }
-        for (kind, rest) in candidates {
-            let Some((encoded, _)) = take_field(rest) else {
-                continue;
-            };
-            if let Ok(cert) = Certificate::from_openssh(&format!("{kind} {encoded}")) {
-                return Ok(AuthorizedKey::Certificate(Box::new(cert)));
-            }
-            if let Ok(key) = russh::keys::parse_public_key_base64(encoded)
-                && !matches!(key.algorithm(), Algorithm::Other(_))
-            {
-                return Ok(AuthorizedKey::Public(key));
-            }
-        }
+        _ => Ok(AuthorizedKey::Certificate(Box::new(
+            Certificate::from_openssh(line).context("invalid OpenSSH public key or certificate")?,
+        ))),
     }
-    bail!("no key found")
-}
-
-fn take_field(input: &str) -> Option<(&str, &str)> {
-    let input = input.trim_start_matches([' ', '\t']);
-    if input.is_empty() {
-        return None;
-    }
-    let mut quoted = false;
-    let mut escaped = false;
-    for (i, ch) in input.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if quoted => escaped = true,
-            '"' => quoted = !quoted,
-            ' ' | '\t' if !quoted => return Some((&input[..i], &input[i..])),
-            _ => {}
-        }
-    }
-    (!quoted).then_some((input, ""))
 }
 
 pub fn parse_public_key(line: &str) -> Result<PublicKey> {
@@ -101,11 +67,7 @@ pub fn parse_public_key(line: &str) -> Result<PublicKey> {
 
 pub fn trusted_set(lines: &[String]) -> Result<TrustedSet> {
     let mut set = TrustedSet::new();
-    for line in lines
-        .iter()
-        .map(|line| line.trim())
-        .filter(|line| !line.is_empty())
-    {
+    for line in lines.iter().filter(|line| !line.trim().is_empty()) {
         let parsed = parse_authorized_key(line).with_context(|| format!("trusted key {line:?}"))?;
         let key = parsed.ed25519().with_context(|| {
             format!(
@@ -113,7 +75,7 @@ pub fn trusted_set(lines: &[String]) -> Result<TrustedSet> {
                 parsed.algorithm()
             )
         })?;
-        set.insert(key.public_key_bytes());
+        set.insert(key.key_data().clone());
     }
     if set.is_empty() {
         bail!("no usable trusted keys");
@@ -122,23 +84,18 @@ pub fn trusted_set(lines: &[String]) -> Result<TrustedSet> {
 }
 
 pub fn trusted(set: &TrustedSet, key: &PublicKey) -> bool {
-    set.contains(&key.public_key_bytes())
+    set.contains(key.key_data())
 }
 
 pub fn client_host_map(entries: &[ClientEntry]) -> Result<(ClientHostMap, Vec<String>)> {
     let mut map = ClientHostMap::new();
     let mut warnings = Vec::new();
     for entry in entries {
-        for line in entry
-            .keys
-            .iter()
-            .map(|line| line.trim())
-            .filter(|line| !line.is_empty())
-        {
+        for line in entry.keys.iter().filter(|line| !line.trim().is_empty()) {
             let parsed = parse_authorized_key(line)
                 .with_context(|| format!("authorizedKeys host {:?} key {line:?}", entry.host))?;
             if let Some(key) = parsed.ed25519() {
-                map.insert(key.public_key_bytes(), entry.host.clone());
+                map.insert(key.key_data().clone(), entry.host.clone());
             } else {
                 warnings.push(format!(
                     "authorizedKeys host {:?}: ignoring non-ed25519 key ({})",
@@ -152,7 +109,13 @@ pub fn client_host_map(entries: &[ClientEntry]) -> Result<(ClientHostMap, Vec<St
 }
 
 pub fn host_for<'a>(map: &'a ClientHostMap, key: &PublicKey) -> Option<&'a str> {
-    map.get(&key.public_key_bytes()).map(String::as_str)
+    map.get(key.key_data()).map(String::as_str)
+}
+
+pub(crate) fn load_private_key(path: &Path) -> Result<PrivateKey> {
+    let key = russh::keys::load_secret_key(path, None)?;
+    ensure!(!key.is_encrypted(), "private key is passphrase protected");
+    Ok(key)
 }
 
 pub fn load_signers(dir: impl AsRef<Path>) -> Result<(Vec<PrivateKey>, Vec<String>)> {
@@ -172,19 +135,7 @@ pub fn load_signers(dir: impl AsRef<Path>) -> Result<(Vec<PrivateKey>, Vec<Strin
     let mut signers = Vec::new();
     let mut skipped = Vec::new();
     for path in matches {
-        let result = fs::read_to_string(&path)
-            .context("reading private key")
-            .and_then(|data| {
-                if !data.contains("-----BEGIN ") {
-                    bail!("unsupported private key format");
-                }
-                let key = decode_secret_key(&data, None)?;
-                if key.is_encrypted() {
-                    bail!("private key is passphrase protected");
-                }
-                Ok(key)
-            });
-        match result {
+        match load_private_key(&path) {
             Ok(key) => signers.push(key),
             Err(error) => skipped.push(format!("{}: {error:#}", path.display())),
         }
@@ -270,18 +221,20 @@ mod tests {
     }
 
     #[test]
-    fn authorized_key_options_comments_and_whitespace() {
+    fn accepts_one_openssh_key_with_an_optional_comment() {
         let ed = key(Algorithm::Ed25519).public_key().to_openssh().unwrap();
-        let expected = parse_public_key(&ed).unwrap().public_key_bytes();
+        let set = trusted_set(std::slice::from_ref(&ed)).unwrap();
+        for line in [ed.clone(), format!("\t{ed} comment words  \n")] {
+            assert!(trusted(&set, &parse_public_key(&line).unwrap()));
+        }
         for line in [
             format!("# comment\n{ed} comment words"),
-            format!("command=\"echo hello\",no-pty\t{ed}"),
-            format!("\t{ed}\tcomment"),
+            format!("command=\"echo hello\",no-pty {ed}"),
+            format!("{ed}\n{ed}"),
+            format!("{ed}\n\n"),
+            ed.replacen("ssh-ed25519", "ssh-rsa", 1),
         ] {
-            assert_eq!(
-                parse_public_key(&line).unwrap().public_key_bytes(),
-                expected
-            );
+            assert!(trusted_set(&[line]).is_err());
         }
     }
 

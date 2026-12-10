@@ -210,7 +210,7 @@ fn execute(command: Command, config: Option<&Path>) -> Result<i32> {
 }
 
 fn with_client<T>(config: Option<&Path>, run: impl FnOnce(&Client) -> Result<T>) -> Result<T> {
-    let client = Client::dial(&config::load_client(config)?)?;
+    let client = Client::dial(&config::load_client_unvalidated(config)?)?;
     let result = run(&client);
     let _ = client.close();
     result
@@ -290,7 +290,8 @@ fn remote(
         if !wanted(&typed) {
             return None;
         }
-        let cfg = config::load_client(nonempty(typed.get_one::<OsString>("config"))).ok()?;
+        let cfg =
+            config::load_client_unvalidated(nonempty(typed.get_one::<OsString>("config"))).ok()?;
         let client = Client::dial(&cfg).ok()?;
         let words = complete(&|path| client.read_dir(path), word);
         let _ = client.close();

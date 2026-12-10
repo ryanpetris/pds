@@ -6,7 +6,6 @@
 mod fs;
 mod http;
 mod iface;
-mod mime;
 mod sftp;
 
 pub use http::HttpBody;
@@ -19,7 +18,7 @@ use russh::{Channel, ChannelId, server as ssh};
 use std::{
     collections::HashMap,
     net::{Shutdown, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -162,7 +161,7 @@ impl Server {
         let guard = SocketGuard(socket.try_clone()?);
         let socket = TcpStream::from_std(socket)?;
         let (authenticated, ready) = oneshot::channel();
-        let sessions = Arc::new(Mutex::new(Vec::new()));
+        let sessions = TaskTracker::new();
         let handler = Ssh {
             server: self.clone(),
             peer,
@@ -194,10 +193,8 @@ impl Server {
             }
         }
         guard.shutdown();
-        let sessions = std::mem::take(&mut *sessions.lock().unwrap());
-        for done in sessions {
-            let _ = done.await;
-        }
+        sessions.close();
+        sessions.wait().await;
         result.map_err(Into::into)
     }
 }
@@ -220,21 +217,19 @@ struct Ssh {
     host: Option<String>,
     channels: HashMap<ChannelId, Channel<ssh::Msg>>,
     authenticated: Option<oneshot::Sender<()>>,
-    sessions: Arc<Mutex<Vec<oneshot::Receiver<()>>>>,
+    sessions: TaskTracker,
 }
 
 impl ssh::Handler for Ssh {
     type Error = russh::Error;
 
-    async fn auth_none(&mut self, user: &str) -> Result<ssh::Auth, Self::Error> {
-        Ok(
-            if self.server.config.allow_anonymous && user == config::ANONYMOUS_USER {
-                self.host = None;
-                ssh::Auth::Accept
-            } else {
-                ssh::Auth::reject()
-            },
-        )
+    async fn auth_none(&mut self, _: &str) -> Result<ssh::Auth, Self::Error> {
+        Ok(if self.server.config.allow_anonymous {
+            self.host = None;
+            ssh::Auth::Accept
+        } else {
+            ssh::Auth::reject()
+        })
     }
 
     async fn auth_publickey_offered(
@@ -307,14 +302,14 @@ impl ssh::Handler for Ssh {
             && let Some(channel) = self.channels.remove(&id)
         {
             session.channel_success(id)?;
-            let (handler, done) = sftp::Sftp::new(
+            let handler = sftp::Sftp::new(
                 fs::View {
                     config: self.server.config.clone(),
                     host: self.host.clone(),
                 },
                 self.server.committer.clone(),
+                self.sessions.token(),
             );
-            self.sessions.lock().unwrap().push(done);
             russh_sftp::server::run(channel.into_stream(), handler).await;
         } else {
             session.channel_failure(id)?;
@@ -380,13 +375,5 @@ impl ssh::Handler for Ssh {
         session: &mut ssh::Session,
     ) -> Result<(), Self::Error> {
         session.channel_failure(id)
-    }
-    async fn agent_request(
-        &mut self,
-        id: ChannelId,
-        session: &mut ssh::Session,
-    ) -> Result<bool, Self::Error> {
-        session.channel_failure(id)?;
-        Ok(false)
     }
 }

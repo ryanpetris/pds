@@ -13,7 +13,6 @@ pub(super) enum Resolved<'a> {
     Root,
     Internal,
     Bucket {
-        name: &'a str,
         bucket: &'a config::Bucket,
         sub: String,
         meta: bool,
@@ -47,19 +46,20 @@ pub(super) fn invalid() -> anyhow::Error {
     io::Error::from(io::ErrorKind::InvalidInput).into()
 }
 
-pub(super) fn virtual_file(name: &str, size: u64, mode: u32) -> File {
-    File::new(
-        name,
-        FileAttributes {
-            size: Some(size),
-            uid: Some(0),
-            gid: Some(0),
-            permissions: Some(mode),
-            atime: Some(0),
-            mtime: Some(0),
-            ..Default::default()
-        },
-    )
+pub(super) fn virtual_attrs(size: u64, mode: u32) -> FileAttributes {
+    FileAttributes {
+        size: Some(size),
+        uid: Some(0),
+        gid: Some(0),
+        permissions: Some(mode),
+        atime: Some(0),
+        mtime: Some(0),
+        ..Default::default()
+    }
+}
+
+fn virtual_file(name: &str, size: u64, mode: u32) -> File {
+    File::new(name, virtual_attrs(size, mode))
 }
 
 pub(super) fn attributes(metadata: &std::fs::Metadata) -> FileAttributes {
@@ -92,11 +92,7 @@ impl View {
             parts.remove(0);
             parts[0] = &self.config.exec_bucket;
         }
-        let (name, bucket) = self
-            .config
-            .buckets
-            .get_key_value(parts[0])
-            .ok_or_else(missing)?;
+        let bucket = self.config.buckets.get(parts[0]).ok_or_else(missing)?;
         let rest = &mut parts[1..];
         let meta = rest == [config::NAME_META];
         let push = rest == [config::NAME_PUSH];
@@ -108,7 +104,6 @@ impl View {
             rest[0] = host.unwrap();
         }
         Ok(Resolved::Bucket {
-            name,
             bucket,
             sub: rest.join("/"),
             meta,
@@ -166,28 +161,22 @@ impl View {
 
     pub fn stat(&self, path: &str) -> Result<FileAttributes> {
         match self.resolve(path)? {
-            Resolved::Root | Resolved::Internal => Ok(virtual_file("", 0, 0o40555).attrs),
+            Resolved::Root | Resolved::Internal => Ok(virtual_attrs(0, 0o40555)),
             Resolved::Bucket {
-                name,
                 bucket,
                 sub,
                 meta,
                 push,
             } => {
                 if meta {
-                    return Ok(virtual_file(
-                        config::NAME_META,
-                        store::meta(bucket)?.len() as u64,
-                        0o100444,
-                    )
-                    .attrs);
+                    return Ok(virtual_attrs(store::meta(bucket)?.len() as u64, 0o100444));
                 }
                 if push {
-                    return Ok(virtual_file(config::NAME_PUSH, 0, 0o100200).attrs);
+                    return Ok(virtual_attrs(0, 0o100200));
                 }
                 match store::stat(bucket, &sub) {
                     Ok(metadata) => Ok(attributes(&metadata)),
-                    Err(_) if sub.is_empty() => Ok(virtual_file(name, 0, 0o40555).attrs),
+                    Err(_) if sub.is_empty() => Ok(virtual_attrs(0, 0o40555)),
                     Err(error) => Err(error),
                 }
             }

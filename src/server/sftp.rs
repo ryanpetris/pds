@@ -9,7 +9,7 @@ use russh_sftp::{
     protocol::*,
     server::{Handler, StatusReply},
 };
-use tokio::sync::oneshot;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use super::fs::{self, Resolved, View};
 use crate::{Result, store};
@@ -17,28 +17,27 @@ use crate::{Result, store};
 enum Opened {
     File(File),
     Meta(Vec<u8>),
-    Directory(std::vec::IntoIter<russh_sftp::protocol::File>),
+    Directory {
+        entries: std::vec::IntoIter<russh_sftp::protocol::File>,
+        attrs: FileAttributes,
+    },
     Upload(store::Pusher),
-}
-
-struct Entry {
-    path: String,
-    opened: Opened,
 }
 
 struct State {
     view: View,
     committer: Arc<store::Committer>,
-    handles: HashMap<String, Entry>,
+    handles: HashMap<SftpHandle, Opened>,
     next: u64,
-    _done: oneshot::Sender<()>,
+    // Drop the token after the handles so disconnect waits for upload cleanup.
+    _tracked: TaskTrackerToken,
 }
 
 impl State {
-    fn insert(&mut self, id: u32, path: String, opened: Opened) -> Handle {
+    fn insert(&mut self, id: u32, opened: Opened) -> Handle {
         self.next += 1;
-        let handle = self.next.to_string();
-        self.handles.insert(handle.clone(), Entry { path, opened });
+        let handle: SftpHandle = self.next.to_string().into();
+        self.handles.insert(handle.clone(), opened);
         Handle { id, handle }
     }
 }
@@ -48,20 +47,16 @@ pub(super) struct Sftp {
 }
 
 impl Sftp {
-    pub fn new(view: View, committer: Arc<store::Committer>) -> (Self, oneshot::Receiver<()>) {
-        let (done, finished) = oneshot::channel();
-        (
-            Self {
-                state: Some(State {
-                    view,
-                    committer,
-                    handles: HashMap::new(),
-                    next: 0,
-                    _done: done,
-                }),
-            },
-            finished,
-        )
+    pub fn new(view: View, committer: Arc<store::Committer>, token: TaskTrackerToken) -> Self {
+        Self {
+            state: Some(State {
+                view,
+                committer,
+                handles: HashMap::new(),
+                next: 0,
+                _tracked: token,
+            }),
+        }
     }
 
     async fn blocking<T: Send + 'static>(
@@ -82,9 +77,10 @@ impl Sftp {
 
 impl Drop for Sftp {
     fn drop(&mut self) {
-        // Pending uploads are discarded; only CLOSE publishes a validated file.
-        let state = self.state.take();
-        tokio::task::spawn_blocking(move || drop(state));
+        // Only CLOSE publishes a validated file.
+        if let Some(state) = self.state.take() {
+            tokio::task::spawn_blocking(move || drop(state));
+        }
     }
 }
 
@@ -140,7 +136,6 @@ impl Handler for Sftp {
                 sub,
                 meta,
                 push,
-                ..
             } = s.view.resolve(&path)?
             else {
                 return Err(fs::invalid());
@@ -162,15 +157,15 @@ impl Handler for Sftp {
             } else {
                 return Err(fs::invalid());
             };
-            Ok(s.insert(id, path, opened))
+            Ok(s.insert(id, opened))
         })
         .await
     }
 
-    async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
         self.blocking(move |s| {
-            let entry = s.handles.remove(&handle).ok_or_else(fs::invalid)?;
-            if let Opened::Upload(pusher) = entry.opened {
+            let opened = s.handles.remove(&handle).ok_or_else(fs::invalid)?;
+            if let Opened::Upload(pusher) = opened {
                 pusher.finish(&s.committer)?;
             }
             Ok(ok(id))
@@ -181,14 +176,14 @@ impl Handler for Sftp {
     async fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
         self.blocking(move |s| {
-            let entry = s.handles.get_mut(&handle).ok_or_else(fs::invalid)?;
+            let opened = s.handles.get_mut(&handle).ok_or_else(fs::invalid)?;
             let mut data = vec![0; len.min(32768) as usize];
-            let n = match &mut entry.opened {
+            let n = match opened {
                 Opened::File(file) => {
                     file.seek(SeekFrom::Start(offset))?;
                     file.read(&mut data)?
@@ -214,17 +209,16 @@ impl Handler for Sftp {
     async fn write(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
         self.blocking(move |s| {
-            let entry = s.handles.get_mut(&handle).ok_or_else(fs::invalid)?;
-            let Opened::Upload(pusher) = &mut entry.opened else {
+            let opened = s.handles.get_mut(&handle).ok_or_else(fs::invalid)?;
+            let Opened::Upload(pusher) = opened else {
                 return Err(fs::invalid());
             };
-            // Passing an invalid signed offset records a sticky error in the pusher.
-            pusher.write_at(&data, i64::try_from(offset).unwrap_or(-1))?;
+            pusher.write_at(&data, offset)?;
             Ok(ok(id))
         })
         .await
@@ -244,29 +238,33 @@ impl Handler for Sftp {
         self.stat(id, path).await
     }
 
-    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
         self.blocking(move |s| {
-            let entry = s.handles.get(&handle).ok_or_else(fs::invalid)?;
-            Ok(Attrs {
-                id,
-                attrs: s.view.stat(&entry.path)?,
-            })
+            let opened = s.handles.get(&handle).ok_or_else(fs::invalid)?;
+            let attrs = match opened {
+                Opened::File(file) => fs::attributes(&file.metadata()?),
+                Opened::Meta(bytes) => fs::virtual_attrs(bytes.len() as u64, 0o100444),
+                Opened::Directory { attrs, .. } => attrs.clone(),
+                Opened::Upload(pusher) => fs::virtual_attrs(pusher.size(), 0o100200),
+            };
+            Ok(Attrs { id, attrs })
         })
         .await
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
         self.blocking(move |s| {
-            let entries = s.view.list(&path)?;
-            Ok(s.insert(id, path, Opened::Directory(entries.into_iter())))
+            let entries = s.view.list(&path)?.into_iter();
+            let attrs = s.view.stat(&path)?;
+            Ok(s.insert(id, Opened::Directory { entries, attrs }))
         })
         .await
     }
 
-    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
         self.blocking(move |s| {
-            let entry = s.handles.get_mut(&handle).ok_or_else(fs::invalid)?;
-            let Opened::Directory(entries) = &mut entry.opened else {
+            let opened = s.handles.get_mut(&handle).ok_or_else(fs::invalid)?;
+            let Opened::Directory { entries, .. } = opened else {
                 return Err(fs::invalid());
             };
             let files: Vec<_> = entries.take(100).collect();
@@ -289,18 +287,7 @@ impl Handler for Sftp {
         Err(status_error(fs::invalid()))
     }
 
-    async fn extended(
-        &mut self,
-        _: u32,
-        request: String,
-        _: Vec<u8>,
-    ) -> Result<Packet, Self::Error> {
-        Err(
-            if request == "posix-rename@openssh.com" || request == "hardlink@openssh.com" {
-                StatusCode::PermissionDenied.into()
-            } else {
-                StatusCode::OpUnsupported.into()
-            },
-        )
+    async fn extended(&mut self, _: u32, _: String, _: Vec<u8>) -> Result<Packet, Self::Error> {
+        Err(StatusCode::OpUnsupported.into())
     }
 }

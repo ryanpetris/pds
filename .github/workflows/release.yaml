@@ -56,23 +56,6 @@ jobs:
             dist/coverage-html.tar.gz
             dist/coverage/
 
-      - name: Derive version
-        id: version
-        shell: bash
-        run: |
-          set -euo pipefail
-          describe="$(git describe --tags --long --match 'v*' 2>/dev/null || true)"
-          if [ -z "$describe" ]; then
-            version="dev"
-          elif [[ "$describe" =~ ^(.+)-0-g[0-9a-f]+$ ]]; then
-            version="${BASH_REMATCH[1]}"
-          elif [[ "$describe" =~ ^(.+)-([0-9]+)-g([0-9a-f]+)$ ]]; then
-            version="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]}"
-          else
-            version="$describe"
-          fi
-          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
-
       - name: Build Linux binaries
         shell: bash
         run: |
@@ -98,6 +81,7 @@ jobs:
             pds-*-x86_64.pkg.tar.zst
 
       - name: Publish release
+        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}

@@ -31,10 +31,11 @@ trustedKeys:
 # identities:
 #   - ~/.ssh/id_ed25519
 
-# If no key authenticates (none configured, or the server rejects it) and the server
-# has allowAnonymous: true, pds retries read-only as the "anonymous" user on that
-# same endpoint. Availability failures try the next endpoint without downgrading.
-# An untrusted host key or exhausted authentication rejection aborts immediately.
-# PDS_ENDPOINT=host:port is a singular hard override that disables this list.
-# Failover only establishes the initial session; commands are not replayed after
-# a connected endpoint fails.
+# pds sends $USER (default: pds) for both keyed and keyless SSH connections. It
+# tries keys first and falls back to keyless read-only (`none`) auth on the same
+# endpoint only when no usable discovered identities exist or all offered keys
+# are explicitly rejected (requires server allowAnonymous: true). Transport
+# failures try the next endpoint without downgrading; an untrusted host key or
+# exhausted auth rejection aborts immediately. PDS_ENDPOINT=host:port is a
+# singular hard override that disables this list. Failover only establishes the
+# initial session; commands are not replayed after a connected endpoint fails.

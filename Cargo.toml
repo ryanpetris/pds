@@ -7,19 +7,29 @@ license = "MIT"
 
 [dependencies]
 anyhow = "1"
-base64 = "0.23.1"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4.6", features = ["derive"] }
 clap_complete = { version = "=4.6.11", features = ["unstable-dynamic"] }
 libc = "0.2"
-granit-parser = "2.0.0"
-russh = { version = "=0.65.0", default-features = false, features = ["ring", "rsa"] }
-russh-sftp = "=3.0.1"
+jiff = { version = "1.1", default-features = false, features = ["serde", "std"] }
+russh = { version = "=0.66.1", default-features = false, features = [
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "hash-sha1",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "key-ecdsa",
+    "key-encryption",
+    "key-rsa",
+    "ring",
+] }
+russh-sftp = "=4.0.0"
 tokio-util = { version = "0.7", features = ["rt"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
-httpdate = "1"
+tower-http = { version = "=0.7.1", features = ["fs"] }
 bytes = "1"
 futures-util = "0.3"
 percent-encoding = "2"
@@ -27,7 +37,6 @@ nix = { version = "0.31", features = ["net"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["unbounded_depth"] }
 serde_yaml_ng = { package = "serde_yaml_bw", version = "2.5.8" }
-stacker = "0.1"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros", "sync", "fs"] }
 

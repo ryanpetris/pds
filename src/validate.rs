@@ -63,10 +63,20 @@ impl Validator {
                 }
                 Ok(())
             }
-            Self::Yaml => crate::yaml::validate(reader).context("invalid yaml"),
+            Self::Yaml => validate_yaml(reader).context("invalid yaml"),
             Self::Unknown(name) => bail!("unknown validator {name:?}"),
         }
     }
+}
+
+fn validate_yaml(mut reader: impl Read) -> Result<()> {
+    let mut data = Vec::new();
+    reader.read_to_end(&mut data)?;
+    // Slice input enables the parser's syntax pre-scan between documents.
+    for document in serde_yaml_ng::Deserializer::from_slice(&data) {
+        serde_yaml_ng::Value::deserialize(document)?;
+    }
+    Ok(())
 }
 
 fn validate_json(reader: impl Read, check_numbers: bool) -> Result<()> {
@@ -194,7 +204,7 @@ impl Serialize for Validator {
 
 impl<'de> Deserialize<'de> for Validator {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(Self::from(crate::config::go_string(deserializer)?.as_str()))
+        Ok(Self::from(String::deserialize(deserializer)?.as_str()))
     }
 }
 
@@ -216,7 +226,16 @@ mod tests {
             ("none", "anything at all", true),
             ("none", "", true),
             ("yaml", "a: 1\nb: [1,2,3]\n", true),
-            ("yaml", "---\na: 1\n---\nb: 2\n", true),
+            ("yaml", "---\na: 1\n---\n- b\n- c\n", true),
+            ("yaml", "---\na: 1\n---\nb: [", false),
+            ("yaml", "---\na: 1\n...\n---\n@", false),
+            ("yaml", "---\na: 1\n---\nb: 1\nb: 2\n", false),
+            ("yaml", "'<<': text\n", true),
+            (
+                "yaml",
+                "a: &a {key: first}\nb: &b {key: second}\nc: {<<: [*a, *b]}\n",
+                true,
+            ),
             ("yaml", "", true),
             ("yaml", "foo: [bar", false),
             ("yaml", "a: 1\na: 2", false),
@@ -270,16 +289,12 @@ mod tests {
     }
 
     #[test]
-    fn yaml_handles_deep_documents_and_rejects_collection_keys() {
-        for depth in [256, 10000] {
-            let document = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
-            validate("yaml", document.as_bytes()).unwrap();
-        }
-        assert!(validate("yaml", b"? [a, b]\n: value\n".as_slice()).is_err());
-        assert!(validate("yaml", b"? {a: b}\n: value\n".as_slice()).is_err());
-        assert!(validate("yaml", b"value: !!binary invalid!\n".as_slice()).is_err());
+    fn yaml_uses_parser_limits_and_accepts_yaml_collection_keys() {
+        let deep = format!("{}0{}", "[".repeat(256), "]".repeat(256));
+        assert!(validate("yaml", deep.as_bytes()).is_err());
+        validate("yaml", b"? [a, b]\n: value\n".as_slice()).unwrap();
+        validate("yaml", b"? {a: b}\n: value\n".as_slice()).unwrap();
         assert!(validate("yaml", b"&a [*a]\n".as_slice()).is_err());
-        assert!(validate("yaml", b"a: {<<: 1}\n".as_slice()).is_err());
         validate("yaml", b"value: !custom text\n".as_slice()).unwrap();
     }
 }

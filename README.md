@@ -73,27 +73,29 @@ push anywhere else. Reads are open: any authorized client may read any path.
 
 ### Anonymous (read-only) access
 
-Setting `allowAnonymous: true` on the server lets clients connect **without a key**.
-Anonymous clients are strictly read-only: they may read any bucket but cannot push and
-have no `.self` host directory. They connect as the reserved SSH user `anonymous`.
-Authenticated clients keep using their key and host identity. With
-`allowAnonymous` set, `authorizedKeys` becomes optional (a server can be
-anonymous-read-only only).
+Setting `allowAnonymous: true` on the server enables keyless read-only access via SSH
+`none` authentication. Anonymous clients can read any bucket, cannot push, and have no
+host identity or `.self` directory. `pdsd` ignores the SSH username. Authenticated
+clients keep using their key and host identity. With `allowAnonymous` set,
+`authorizedKeys` becomes optional, so a server can serve anonymous reads only.
 
-`pds` reaches this automatically: it tries key authentication first and, if the server
-**rejects the credentials** (or no key is configured), retries read-only as `anonymous`
-on that same endpoint. The anonymous fallback fires *only* on a credentials rejection.
-A network or protocol failure tries the next configured endpoint without downgrading;
-a host-key mismatch (possible MITM) aborts the entire sequence.
+`pds` sends `$USER` (defaulting to `pds`) for both keyed and keyless SSH connections.
+It tries keys first and attempts keyless `none` authentication on the same endpoint only
+when no usable discovered identities exist or the server explicitly rejects all offered
+keys. An unusable explicitly configured key is a configuration error. Network or
+protocol failures advance to the next endpoint without downgrading, and an untrusted
+host key stops immediately. When `allowAnonymous` is enabled, third-party SSH clients
+that probe `none` first (e.g. OpenSSH) can receive a read-only session before offering
+their key.
 
 ### HTTP read access
 
 Setting `httpListen` on the server starts a second listener (its own port; SSH is
 untouched) that serves the same buckets **read-only over plain HTTP**, with `GET`/`HEAD`
-only, no pushes, no `.self`. Directories return a JSON listing; files stream with `Range`
-support; `<bucket>/.meta` returns the bucket's metadata. This is the anonymous tier over a
-different transport, so `httpListen` **requires `allowAnonymous: true`** (otherwise `pdsd`
-exits at startup).
+only, no pushes, and no `.self`. Virtual and bucket directories return a JSON listing,
+`<bucket>/.meta` returns the bucket's metadata, and regular files are served by the
+default static file handler. This is the anonymous tier over a different transport, so
+`httpListen` **requires `allowAnonymous: true`** (otherwise `pdsd` exits at startup).
 
 ```
 curl http://pds.example.com:8080/scripts/hello.sh     # a file
@@ -125,7 +127,9 @@ scalars are overridden by the higher tier. The client's ordered `endpoints` list
 exception: a higher layer replaces it so that layer can choose a new primary. An optional
 `--config FILE` is merged last, at the highest precedence.
 
-On-disk keys are camelCase.
+Config files use standard YAML with camelCase keys and typed field values, merged under
+the layer rules above. Each key entry in `trustedKeys` and `authorizedKeys` is one
+ordinary OpenSSH public key, with an optional comment.
 
 ### `pds` client: `pds/client/config.yaml`
 
@@ -167,7 +171,7 @@ node after an ambiguous disconnect.
 sshListen: ":2222"               # ":port" (all), an IP literal, a hostname, or "iface:<name>:port"
 httpListen: ":8080"              # optional; read-only HTTP on its own port (requires allowAnonymous)
 execBucket: scripts              # optional; exposed as .pds/exec; must be a mode:ro bucket
-allowAnonymous: false            # optional; allow keyless read-only clients (user "anonymous")
+allowAnonymous: false            # optional; allow keyless read-only clients
 authorizedKeys:               # client public key -> host name
   - host: web01
     keys:

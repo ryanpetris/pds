@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
+use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::{Request, StatusCode};
 use russh::{
@@ -80,7 +81,6 @@ impl Fixture {
         }
         std::fs::write(dir.path().join("scripts/run"), b"#!/bin/sh\necho ok\n").unwrap();
         std::fs::write(dir.path().join("raw/sample"), b"0123456789").unwrap();
-        std::fs::write(dir.path().join("raw/empty"), b"").unwrap();
         let server = Server::new(config, vec![key()]).unwrap();
         Self {
             dir,
@@ -115,29 +115,33 @@ impl client::Handler for Pinned {
     }
 }
 
-async fn connect(
-    fixture: &Fixture,
-    addr: std::net::SocketAddr,
-    anonymous: bool,
-) -> (client::Handle<Pinned>, SftpSession) {
+async fn connect_client(fixture: &Fixture, addr: std::net::SocketAddr) -> client::Handle<Pinned> {
     let mut config = client::Config::default();
     config.preferred.key = std::borrow::Cow::Owned(vec![Algorithm::Ed25519]);
-    let mut client = client::connect(
+    client::connect(
         Arc::new(config),
         addr,
         Pinned(fixture.server.ssh.keys[0].public_key().clone()),
     )
     .await
-    .unwrap();
+    .unwrap()
+}
+
+async fn open_sftp(client: &client::Handle<Pinned>) -> SftpSession {
+    let mut channel = client.channel_open_session().await.unwrap();
+    channel.request_subsystem(true, "sftp").await.unwrap();
+    assert!(matches!(channel.wait().await, Some(ChannelMsg::Success)));
+    SftpSession::new(channel.into_stream()).await.unwrap()
+}
+
+async fn connect(
+    fixture: &Fixture,
+    addr: std::net::SocketAddr,
+    anonymous: bool,
+) -> (client::Handle<Pinned>, SftpSession) {
+    let mut client = connect_client(fixture, addr).await;
     if anonymous {
-        assert!(!client.authenticate_none("someone").await.unwrap().success());
-        assert!(
-            client
-                .authenticate_none(config::ANONYMOUS_USER)
-                .await
-                .unwrap()
-                .success()
-        );
+        assert!(client.authenticate_none("someone").await.unwrap().success());
     } else {
         assert!(
             client
@@ -150,10 +154,7 @@ async fn connect(
                 .success()
         );
     }
-    let mut channel = client.channel_open_session().await.unwrap();
-    channel.request_subsystem(true, "sftp").await.unwrap();
-    assert!(matches!(channel.wait().await, Some(ChannelMsg::Success)));
-    let sftp = SftpSession::new(channel.into_stream()).await.unwrap();
+    let sftp = open_sftp(&client).await;
     (client, sftp)
 }
 
@@ -190,6 +191,25 @@ fn host_keys_and_anonymous_configuration() {
 }
 
 #[tokio::test]
+async fn keyless_auth_requires_anonymous_access() {
+    let mut fixture = Fixture::new();
+    let mut config = (*fixture.server.config).clone();
+    config.allow_anonymous = false;
+    fixture.server = Server::new(config, vec![key()]).unwrap();
+    let (addr, stop, task) = fixture.start().await;
+    let mut client = connect_client(&fixture, addr).await;
+    assert!(
+        !client
+            .authenticate_none("anonymous")
+            .await
+            .unwrap()
+            .success()
+    );
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn sftp_push_validation_offsets_reads_and_anonymous_permissions() {
     let fixture = Fixture::new();
     let (addr, stop, task) = fixture.start().await;
@@ -200,6 +220,8 @@ async fn sftp_push_validation_offsets_reads_and_anonymous_permissions() {
     upload.write_all(&bytes[8..]).await.unwrap();
     upload.seek(std::io::SeekFrom::Start(0)).await.unwrap();
     upload.write_all(&bytes[..8]).await.unwrap();
+    upload.flush().await.unwrap();
+    assert_eq!(upload.metadata().await.unwrap().len(), bytes.len() as u64);
     upload.close().await.unwrap();
     assert_eq!(
         std::fs::read(fixture.dir.path().join("data/writer/latest.json")).unwrap(),
@@ -210,8 +232,14 @@ async fn sftp_push_validation_offsets_reads_and_anonymous_permissions() {
         sftp.read("/.pds/exec/run").await.unwrap(),
         b"#!/bin/sh\necho ok\n"
     );
-    let meta: serde_yaml_ng::Value =
-        serde_yaml_ng::from_slice(&sftp.read("data/.meta").await.unwrap()).unwrap();
+    let mut meta_file = sftp.open("data/.meta").await.unwrap();
+    let mut meta_bytes = Vec::new();
+    meta_file.read_to_end(&mut meta_bytes).await.unwrap();
+    assert_eq!(
+        meta_file.metadata().await.unwrap().len(),
+        meta_bytes.len() as u64
+    );
+    let meta: serde_yaml_ng::Value = serde_yaml_ng::from_slice(&meta_bytes).unwrap();
     assert_eq!(meta["byHost"], true);
     assert_eq!(meta["extension"], "json");
     let mut bad = sftp.create("data/.push").await.unwrap();
@@ -277,13 +305,41 @@ async fn sftp_push_validation_offsets_reads_and_anonymous_permissions() {
 }
 
 #[tokio::test]
-async fn disconnect_discards_unclosed_valid_upload() {
+async fn sftp_fstat_uses_open_file_after_replacement() {
+    let fixture = Fixture::new();
+    let (addr, stop, task) = fixture.start().await;
+    let (_client, sftp) = connect(&fixture, addr, false).await;
+    let mut upload = sftp.create("raw/.push").await.unwrap();
+    upload.write_all(b"old").await.unwrap();
+    upload.close().await.unwrap();
+    let mut old = sftp.open("raw/latest.bin").await.unwrap();
+
+    let mut upload = sftp.create("raw/.push").await.unwrap();
+    upload.write_all(b"replacement").await.unwrap();
+    upload.close().await.unwrap();
+
+    assert_eq!(sftp.metadata("raw/latest.bin").await.unwrap().len(), 11);
+    assert_eq!(old.metadata().await.unwrap().len(), 3);
+    let mut bytes = Vec::new();
+    old.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, b"old");
+
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn disconnect_discards_unclosed_uploads_on_all_channels() {
     let fixture = Fixture::new();
     let (addr, stop, task) = fixture.start().await;
     let (client, sftp) = connect(&fixture, addr, false).await;
+    let second = open_sftp(&client).await;
     let mut upload = sftp.create("raw/.push").await.unwrap();
     upload.write_all(b"partial valid bytes").await.unwrap();
     upload.flush().await.unwrap();
+    let mut second_upload = second.create("raw/.push").await.unwrap();
+    second_upload.write_all(b"more valid bytes").await.unwrap();
+    second_upload.flush().await.unwrap();
     client
         .disconnect(russh::Disconnect::ByApplication, "source read failed", "")
         .await
@@ -304,19 +360,19 @@ async fn disconnect_discards_unclosed_valid_upload() {
                 .to_string_lossy()
                 .starts_with(".tmp-"))
     );
-    drop(upload);
-    drop(sftp);
 }
 
 #[tokio::test]
 async fn sparse_offsets_and_sticky_oversize_errors() {
     let fixture = Fixture::new();
-    let (mut handler, done) = sftp::Sftp::new(
+    let sessions = TaskTracker::new();
+    let mut handler = sftp::Sftp::new(
         fs::View {
             config: fixture.server.config.clone(),
             host: Some("writer".into()),
         },
         fixture.server.committer.clone(),
+        sessions.token(),
     );
     use russh_sftp::{
         protocol::{FileAttributes, OpenFlags},
@@ -336,6 +392,11 @@ async fn sparse_offsets_and_sticky_oversize_errors() {
         .write(2, handle.clone(), 5, b"end".to_vec())
         .await
         .unwrap();
+    handler.write(2, handle.clone(), 20, vec![]).await.unwrap();
+    assert_eq!(
+        handler.fstat(2, handle.clone()).await.unwrap().attrs.len(),
+        8
+    );
     handler.close(3, handle.clone()).await.unwrap();
     assert_eq!(
         std::fs::read(fixture.dir.path().join("raw/latest.bin")).unwrap(),
@@ -385,7 +446,46 @@ async fn sparse_offsets_and_sticky_oversize_errors() {
         b"\0\0\0\0\0end"
     );
     drop(handler);
-    let _ = done.await;
+    sessions.close();
+    sessions.wait().await;
+}
+
+#[tokio::test]
+async fn sftp_rejects_unadvertised_extensions() {
+    use russh_sftp::{protocol::StatusCode, server::Handler};
+
+    let fixture = Fixture::new();
+    let sessions = TaskTracker::new();
+    let mut handler = sftp::Sftp::new(
+        fs::View {
+            config: fixture.server.config.clone(),
+            host: Some("writer".into()),
+        },
+        fixture.server.committer.clone(),
+        sessions.token(),
+    );
+    assert!(
+        handler
+            .init(3, Default::default())
+            .await
+            .unwrap()
+            .extensions
+            .is_empty()
+    );
+    for request in [
+        "posix-rename@openssh.com",
+        "hardlink@openssh.com",
+        "unknown",
+    ] {
+        let err = handler
+            .extended(1, request.into(), vec![])
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code, StatusCode::OpUnsupported);
+    }
+    drop(handler);
+    sessions.close();
+    sessions.wait().await;
 }
 
 async fn http(
@@ -406,110 +506,43 @@ async fn http(
         body.collect().await.unwrap().to_bytes(),
     )
 }
-use bytes::Bytes;
-
 #[tokio::test]
 async fn http_ranges_head_preconditions_and_virtual_entries() {
     let fixture = Fixture::new();
+    std::fs::File::open(fixture.dir.path().join("raw/sample"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::new(1_700_000_000, 999_000_000))
+        .unwrap();
     let (status, headers, bytes) = http(&fixture.server, "GET", "/raw/sample", &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(bytes, "0123456789");
-    assert_eq!(headers["content-type"], "text/plain; charset=utf-8");
+    assert_eq!(headers["content-type"], "application/octet-stream");
     assert_eq!(headers["accept-ranges"], "bytes");
     let modified = headers["last-modified"].to_str().unwrap();
-    for (range, expected) in [
-        ("bytes=2-5", "2345"),
-        ("bytes=-3", "789"),
-        ("bytes=8-", "89"),
-        ("bytes=20-,0-1", "01"),
-    ] {
-        let (status, headers, bytes) =
-            http(&fixture.server, "GET", "/raw/sample", &[("range", range)]).await;
-        assert_eq!(status, StatusCode::PARTIAL_CONTENT, "{range}");
-        assert_eq!(bytes, expected);
-        assert_eq!(headers["content-length"], expected.len().to_string());
-    }
     let (status, headers, bytes) = http(
         &fixture.server,
         "GET",
-        "/raw/sample",
-        &[("range", "bytes=0-1,8-9")],
-    )
-    .await;
-    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
-    assert!(
-        headers["content-type"]
-            .to_str()
-            .unwrap()
-            .starts_with("multipart/byteranges; boundary=")
-    );
-    assert_eq!(headers["content-length"], bytes.len().to_string());
-    let text = String::from_utf8(bytes.to_vec()).unwrap();
-    assert!(text.contains("Content-Range: bytes 0-1/10\r\n"));
-    assert!(text.contains("\r\n\r\n01\r\n"));
-    assert!(text.contains("\r\n\r\n89\r\n"));
-    let (status, headers, bytes) = http(
-        &fixture.server,
-        "HEAD",
         "/raw/sample",
         &[("range", "bytes=2-5")],
     )
     .await;
     assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(headers["content-range"], "bytes 2-5/10");
     assert_eq!(headers["content-length"], "4");
+    assert_eq!(bytes, "2345");
+    let (status, headers, bytes) = http(&fixture.server, "HEAD", "/raw/sample", &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-length"], "10");
     assert!(bytes.is_empty());
-    let (status, headers, _) = http(
+    let (status, _, bytes) = http(
         &fixture.server,
         "GET",
         "/raw/sample",
-        &[("range", "bytes=99-")],
+        &[("if-modified-since", modified)],
     )
     .await;
-    assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
-    assert_eq!(headers["content-range"], "bytes */10");
-    assert!(!headers.contains_key("last-modified"));
-    assert_eq!(
-        http(
-            &fixture.server,
-            "GET",
-            "/raw/empty",
-            &[("range", "bytes=0-")]
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        http(
-            &fixture.server,
-            "GET",
-            "/raw/sample",
-            &[("range", "bytes=0-9,0-9")]
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    for headers in [
-        vec![("if-none-match", "*")],
-        vec![("if-modified-since", modified)],
-    ] {
-        let (status, headers, bytes) = http(&fixture.server, "GET", "/raw/sample", &headers).await;
-        assert_eq!(status, StatusCode::NOT_MODIFIED);
-        assert!(!headers.contains_key("content-type"));
-        assert!(bytes.is_empty());
-    }
-    assert_eq!(
-        http(
-            &fixture.server,
-            "GET",
-            "/raw/sample",
-            &[("if-match", "\"missing\"")]
-        )
-        .await
-        .0,
-        StatusCode::PRECONDITION_FAILED
-    );
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert!(bytes.is_empty());
     assert_eq!(
         http(
             &fixture.server,
@@ -520,45 +553,6 @@ async fn http_ranges_head_preconditions_and_virtual_entries() {
         .await
         .0,
         StatusCode::PRECONDITION_FAILED
-    );
-    assert_eq!(
-        http(
-            &fixture.server,
-            "GET",
-            "/raw/sample",
-            &[
-                ("if-none-match", "\"missing\""),
-                ("if-modified-since", modified)
-            ]
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        http(
-            &fixture.server,
-            "GET",
-            "/raw/sample",
-            &[("range", "bytes=0-1"), ("if-range", modified)]
-        )
-        .await
-        .0,
-        StatusCode::PARTIAL_CONTENT
-    );
-    assert_eq!(
-        http(
-            &fixture.server,
-            "GET",
-            "/raw/sample",
-            &[
-                ("range", "bytes=0-1"),
-                ("if-range", "Thu, 01 Jan 2099 00:00:00 GMT")
-            ]
-        )
-        .await
-        .0,
-        StatusCode::OK
     );
     let (status, headers, bytes) = http(
         &fixture.server,
@@ -575,6 +569,10 @@ async fn http_ranges_head_preconditions_and_virtual_entries() {
     assert_eq!(entries[0]["name"], ".meta");
     assert_eq!(entries[0]["modTime"], "1970-01-01T00:00:00Z");
     assert_eq!(entries[0].as_object().unwrap().len(), 4);
+    let (_, _, bytes) = http(&fixture.server, "GET", "/raw", &[]).await;
+    let entries: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(entries[0]["name"], "sample");
+    assert_eq!(entries[0]["modTime"], "2023-11-14T22:13:20Z");
     for path in ["/data/.self", "/data/.push", "/.pds/missing", "/missing"] {
         assert_eq!(
             http(&fixture.server, "GET", path, &[]).await.0,
@@ -625,6 +623,8 @@ async fn ssh_rejects_other_requests_and_channels() {
     channel.request_subsystem(true, "other").await.unwrap();
     assert!(matches!(channel.wait().await, Some(ChannelMsg::Failure)));
     channel.set_env(true, "PATH", "/").await.unwrap();
+    assert!(matches!(channel.wait().await, Some(ChannelMsg::Failure)));
+    channel.agent_forward(true).await.unwrap();
     assert!(matches!(channel.wait().await, Some(ChannelMsg::Failure)));
     assert!(
         client
@@ -765,9 +765,15 @@ async fn http_streams_files_larger_than_the_upload_limit() {
     assert_eq!(status, StatusCode::PARTIAL_CONTENT);
     assert_eq!(headers["content-range"], "bytes 12582909-12582911/12582912");
     assert_eq!(bytes, "end");
-    let (status, headers, bytes) = http(server, "GET", "/raw/large", &[]).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers["content-length"], "12582912");
-    assert_eq!(bytes.len(), 12 << 20);
-    assert!(bytes.ends_with(b"end"));
+    let request = Request::builder().uri("/raw/large").body(()).unwrap();
+    let response = server.http_response(request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-length"], "12582912");
+    let mut body = response.into_body();
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(!first.is_empty());
+    assert!(first.len() < 12 << 20);
+    let rest = body.collect().await.unwrap().to_bytes();
+    assert_eq!(first.len() + rest.len(), 12 << 20);
+    assert!(rest.ends_with(b"end"));
 }

@@ -7,5 +7,3 @@ pub mod store;
 pub mod validate;
 
 pub use anyhow::{Error, Result};
-
-mod yaml;

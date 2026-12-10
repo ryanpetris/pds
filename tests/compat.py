@@ -31,9 +31,9 @@ import time
 import unittest
 
 
-CLIENT_RESET = dict(endpoints=None, dialTimeout=None, trustedKeys=None, identities=None)
+CLIENT_RESET = dict(endpoints=[], dialTimeout="10s", trustedKeys=[], identities=[])
 SERVER_RESET = dict(sshListen="", httpListen="", allowAnonymous=False,
-                    authorizedKeys=None, execBucket="", buckets=None)
+                    authorizedKeys=[], execBucket="", buckets={})
 SCRIPT = b'''#!/bin/sh
 printf 'name=%s\\n' "${0##*/}"
 printf 'endpoint=%s\\n' "$PDS_ENDPOINT"
@@ -53,6 +53,14 @@ def write_config(path, config):
     return path
 
 
+def reset_config(role, config):
+    # Null replaces inherited collections. The first drop-in restores their types.
+    collections = {key: value for key, value in config.items()
+                   if key != "endpoints" and isinstance(value, (list, dict))}
+    write_config(role / "config.yaml", config | dict.fromkeys(collections))
+    write_config(role / "config.d" / "00-reset.yaml", collections)
+
+
 def environment(root):
     root.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
@@ -65,7 +73,7 @@ def environment(root):
         env[name] = str(path)
     env.update(USER="pds-test", LOGNAME="pds-test")
     for role, reset in (("client", CLIENT_RESET), ("server", SERVER_RESET)):
-        write_config(Path(env["XDG_CONFIG_HOME"]) / "pds" / role / "config.yaml", reset)
+        reset_config(Path(env["XDG_CONFIG_HOME"]) / "pds" / role, reset)
     return env
 
 
@@ -312,9 +320,8 @@ class Compat(unittest.TestCase):
 
     def test_client_layers_replace_endpoints_in_lexical_order(self):
         role = Path(self.env["XDG_CONFIG_HOME"]) / "pds" / "client"
-        write_config(role / "config.yaml", dict(CLIENT_RESET, endpoints=[
+        reset_config(role, dict(CLIENT_RESET, endpoints=[
             dict(host="base.example", sshPort=22)]))
-        (role / "config.d").mkdir()
         (role / "config.d" / "20-last.yml").write_text(
             "endpoints:\n  - host: last.example\n    sshPort: 2222\n", encoding="ascii")
         write_config(role / "config.d" / "10-first.yaml", dict(endpoints=[
@@ -330,7 +337,7 @@ class Compat(unittest.TestCase):
         env = self.env.copy()
         env.pop("XDG_CONFIG_HOME")
         root = Path(env["HOME"]) / ".config" / "pds" / "client"
-        write_config(root / "config.yaml", dict(CLIENT_RESET, endpoints=[
+        reset_config(root, dict(CLIENT_RESET, endpoints=[
             dict(host="home.example", sshPort=2222)]))
         self.assertEqual(self.run_client("endpoint", env=env).stdout, b"home.example:2222\n")
 
@@ -350,13 +357,14 @@ class Compat(unittest.TestCase):
         server = Server(self)
         role = Path(server.env["XDG_CONFIG_HOME"]) / "pds" / "server"
         server.config["buckets"]["scripts"]["path"] = "~/scripts"
+        server.config["buckets"]["metrics"]["mode"] = "ro"
         scripts = Path(server.env["HOME"]) / "scripts"
         scripts.mkdir()
         (scripts / "home.txt").write_bytes(b"home expansion\n")
         write_config(role / "config.d" / "10-base.yaml", server.config)
         (role / "config.d" / "20-extra.yml").write_text(
             "authorizedKeys:\n  - host: node-b\n    keys:\n      - " + self.other_public +
-            "\nbuckets:\n  metrics:\n    mode: RW\n    versioned: false\n", encoding="ascii")
+            "\nbuckets:\n  metrics:\n    mode: rw\n    versioned: false\n", encoding="ascii")
         server.config = dict(buckets=dict(metrics=dict(extension="yml")))
         server.start(explicit_keys=False)
         for identity in (self.client_key, self.other_key):
@@ -612,6 +620,10 @@ class Compat(unittest.TestCase):
 
     def test_anonymous_and_unknown_key_fallback_are_read_only(self):
         server = self.server(anonymous=True)
+        config = self.config(server, identities=[str(self.other_key), str(self.client_key)])
+        self.run_client("push", "metrics", data=b"a: 1\n", config=config)
+        self.assertEqual(self.run_client("pull", "metrics/.self/latest.yaml",
+                                         config=config).stdout, b"a: 1\n")
         for identities in ([], [str(self.other_key)]):
             with self.subTest(identities=bool(identities)):
                 config = self.config(server, identities=identities)
@@ -619,10 +631,8 @@ class Compat(unittest.TestCase):
                                                  config=config).stdout, SCRIPT)
                 self.assertIn("scripts/", self.names(config=config))
                 self.assertNotIn(".self/", self.names("metrics", config=config))
-                self.run_client("push", "metrics", data=b"a: 1\n", config=config, code=None)
+                self.run_client("push", "metrics", data=b"a: 2\n", config=config, code=None)
                 self.run_client("pull", "metrics/.self/latest.yaml", config=config, code=None)
-        config = self.config(server)
-        self.run_client("push", "metrics", data=b"a: 1\n", config=config)
         self.assertEqual((server.buckets["metrics"] / "node-a" / "latest.yaml").read_bytes(),
                          b"a: 1\n")
 

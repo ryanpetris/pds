@@ -20,7 +20,10 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use super::Server;
-use crate::{Result, config::EndpointSpec};
+use crate::{
+    Result,
+    config::{EndpointSpec, service_port, split_host_port},
+};
 
 type AddressSource = Arc<dyn Fn() -> Result<Vec<String>> + Send + Sync>;
 
@@ -216,46 +219,8 @@ fn usable(ip: IpAddr, up: bool) -> bool {
         }
 }
 
-fn service_port(port: &str) -> Result<u16> {
-    if matches!(port, "" | "+" | "-") {
-        return Ok(0);
-    }
-    if let Ok(port) = port.parse::<u16>() {
-        return Ok(port);
-    }
-    let port = port.to_ascii_lowercase();
-    if let Ok(services) = std::fs::read_to_string("/etc/services") {
-        for line in services.lines() {
-            let mut fields = line.split('#').next().unwrap_or("").split_whitespace();
-            if let (Some(name), Some(value)) = (fields.next(), fields.next())
-                && let Some(number) = value.strip_suffix("/tcp")
-                && (name == port || fields.any(|alias| alias == port))
-            {
-                return Ok(number.parse()?);
-            }
-        }
-    }
-    Ok(match port.as_str() {
-        "ftp" => 21,
-        "ftps" => 990,
-        "gopher" => 70,
-        "http" => 80,
-        "https" => 443,
-        "imap2" => 143,
-        "imap3" => 220,
-        "imaps" => 993,
-        "pop3" => 110,
-        "pop3s" => 995,
-        "smtp" => 25,
-        "submissions" => 465,
-        "ssh" => 22,
-        "telnet" => 23,
-        _ => bail!("unknown TCP service {port:?}"),
-    })
-}
-
 fn bind_address(address: &str) -> Result<String> {
-    let (host, port) = crate::config::split_host_port(address)?;
+    let (host, port) = split_host_port(address)?;
     let port = service_port(port)?;
     Ok(if host.contains(':') {
         format!("[{host}]:{port}")
@@ -331,7 +296,7 @@ fn addresses(spec: &EndpointSpec) -> Result<Vec<String>> {
         if let Some(ip) = ip
             && usable(ip, interface.flags.contains(InterfaceFlags::IFF_UP))
         {
-            addresses.push(SocketAddr::new(ip, service_port(port)?).to_string());
+            addresses.push(SocketAddr::new(ip, *port).to_string());
         }
     }
     Ok(addresses)
@@ -428,7 +393,7 @@ mod tests {
         let mut group = Group::new(
             EndpointSpec::Interface {
                 name: "test".into(),
-                port: "1".into(),
+                port: 1,
             },
             false,
         );
@@ -463,7 +428,7 @@ mod tests {
         assert!(
             addresses(&EndpointSpec::Interface {
                 name: "pds-missing-interface".into(),
-                port: "1".into()
+                port: 1
             })
             .unwrap()
             .is_empty()
@@ -504,7 +469,7 @@ mod tests {
         let mut group = Group::new(
             EndpointSpec::Interface {
                 name: "test".into(),
-                port: "0".into(),
+                port: 0,
             },
             true,
         );
@@ -553,7 +518,7 @@ mod tests {
         let mut group = Group::new(
             EndpointSpec::Interface {
                 name: "test".into(),
-                port: "0".into(),
+                port: 0,
             },
             false,
         );
