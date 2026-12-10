@@ -11,6 +11,7 @@ use serde::Serialize;
 use tempfile::NamedTempFile;
 
 use crate::config::{Bucket, Mode};
+use crate::validate::Validator;
 
 pub const MAX_PUSH: u64 = 5 << 20;
 
@@ -86,14 +87,22 @@ pub fn meta(bucket: &Bucket) -> Result<Vec<u8>> {
         #[serde(skip_serializing_if = "Option::is_none")]
         extension: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        validator: Option<&'a str>,
+        validator: Option<Validator>,
     }
     Ok(serde_yaml_ng::to_string(&Meta {
         mode: bucket.mode,
         versioned: bucket.versioned,
         by_host: bucket.by_host,
         extension: bucket.writable().then_some(bucket.extension.as_str()),
-        validator: bucket.writable().then_some(bucket.validator.as_str()),
+        validator: if bucket.writable() {
+            Some(
+                bucket
+                    .validator
+                    .context("writable bucket requires validator")?,
+            )
+        } else {
+            None
+        },
     })?
     .into_bytes())
 }
@@ -128,18 +137,15 @@ impl Committer {
             .map_err(|_| anyhow::anyhow!("commit lock poisoned"))?;
         pusher.temp.as_file().sync_all()?;
         pusher.temp.as_file_mut().seek(SeekFrom::Start(0))?;
-        pusher
-            .bucket
-            .validator
-            .validate(pusher.temp.as_file_mut())?;
+        pusher.validator.validate(pusher.temp.as_file_mut())?;
         let dir = pusher
             .temp
             .path()
             .parent()
             .context("upload has no parent directory")?
             .to_owned();
-        let latest = format!("latest.{}", pusher.bucket.extension);
-        if !pusher.bucket.versioned {
+        let latest = format!("latest.{}", pusher.extension);
+        if !pusher.versioned {
             pusher
                 .temp
                 .persist(dir.join(&latest))
@@ -147,11 +153,7 @@ impl Committer {
             return Ok(latest);
         }
 
-        let name = format!(
-            "{}.{}",
-            now().strftime("%Y%m%d%H%M%S"),
-            pusher.bucket.extension
-        );
+        let name = format!("{}.{}", now().strftime("%Y%m%d%H%M%S"), pusher.extension);
         pusher
             .temp
             .persist_noclobber(dir.join(&name))
@@ -170,7 +172,9 @@ impl Committer {
 
 #[derive(Debug)]
 pub struct Pusher {
-    bucket: Bucket,
+    extension: String,
+    versioned: bool,
+    validator: Validator,
     temp: NamedTempFile,
     size: u64,
     error: Option<String>,
@@ -179,6 +183,9 @@ pub struct Pusher {
 impl Pusher {
     pub fn new(bucket: &Bucket, host: &str) -> Result<Self> {
         ensure!(bucket.writable(), "bucket is read-only");
+        let validator = bucket
+            .validator
+            .context("writable bucket requires validator")?;
         let dir = if bucket.by_host {
             bucket
                 .path
@@ -191,7 +198,9 @@ impl Pusher {
         builder.prefix(".tmp-");
         builder.permissions(fs::Permissions::from_mode(0o666));
         Ok(Self {
-            bucket: bucket.clone(),
+            extension: bucket.extension.clone(),
+            versioned: bucket.versioned,
+            validator,
             temp: builder.tempfile_in(dir)?,
             size: 0,
             error: None,
@@ -224,8 +233,6 @@ impl Pusher {
     pub fn finish(self, committer: &Committer) -> Result<String> {
         committer.commit(self)
     }
-
-    pub fn abort(self) {}
 }
 
 fn atomic_symlink(dir: &Path, target: &str, dest: &str) -> Result<()> {
@@ -242,7 +249,6 @@ fn atomic_symlink(dir: &Path, target: &str, dest: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::validate::Validator;
     use std::io::Read;
     use std::sync::Barrier;
 
@@ -251,7 +257,7 @@ mod tests {
             path: path.into(),
             mode: Mode::ReadWrite,
             extension: "yaml".into(),
-            validator: Validator::Yaml,
+            validator: Some(Validator::Yaml),
             ..Bucket::default()
         }
     }
@@ -325,7 +331,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bucket = Bucket {
             extension: "json".into(),
-            validator: Validator::Json,
+            validator: Some(Validator::Json),
             ..bucket(dir.path())
         };
         let committer = Committer::new();
@@ -350,7 +356,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bucket = Bucket {
             extension: "bin".into(),
-            validator: Validator::None,
+            validator: Some(Validator::None),
             ..bucket(dir.path())
         };
         let committer = Committer::new();
@@ -371,7 +377,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bucket = Bucket {
             extension: "bin".into(),
-            validator: Validator::None,
+            validator: Some(Validator::None),
             ..bucket(dir.path())
         };
         for offset in [MAX_PUSH, 1 << 63, u64::MAX] {
@@ -387,8 +393,6 @@ mod tests {
         assert_eq!(stat(&bucket, "latest.bin").unwrap().len(), MAX_PUSH);
         fs::remove_file(dir.path().join("latest.bin")).unwrap();
         drop(Pusher::new(&bucket, "").unwrap());
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
-        Pusher::new(&bucket, "").unwrap().abort();
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
@@ -464,6 +468,22 @@ mod tests {
     }
 
     #[test]
+    fn writable_bucket_without_validator_fails_before_creating_an_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bucket");
+        let bucket = Bucket {
+            validator: None,
+            ..bucket(&path)
+        };
+        assert_eq!(
+            Pusher::new(&bucket, "").unwrap_err().to_string(),
+            "writable bucket requires validator"
+        );
+        assert!(meta(&bucket).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn operator_symlinks_work_for_reads_and_by_host_writes() {
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -513,7 +533,7 @@ mod tests {
             versioned: true,
             by_host: true,
             extension: "yaml".into(),
-            validator: Validator::Yaml,
+            validator: Some(Validator::Yaml),
         };
         let document: serde_yaml_ng::Value =
             serde_yaml_ng::from_slice(&meta(&bucket).unwrap()).unwrap();
@@ -523,8 +543,13 @@ mod tests {
         assert_eq!(document["extension"], "yaml");
         assert_eq!(document["validator"], "yaml");
         assert_eq!(document.as_mapping().unwrap().len(), 5);
+        let read_only = Bucket {
+            mode: Mode::ReadOnly,
+            validator: Some(Validator::Json),
+            ..Bucket::default()
+        };
         let document: serde_yaml_ng::Value =
-            serde_yaml_ng::from_slice(&meta(&Bucket::default()).unwrap()).unwrap();
+            serde_yaml_ng::from_slice(&meta(&read_only).unwrap()).unwrap();
         assert_eq!(document["mode"], "ro");
         assert_eq!(document["versioned"], false);
         assert_eq!(document["byHost"], false);

@@ -44,6 +44,7 @@ pub struct Server {
 
 impl Server {
     pub fn new(config: config::Server, signers: Vec<keys::PrivateKey>) -> Result<Self> {
+        config.require_writable_validators()?;
         ensure!(
             !signers.is_empty(),
             "no host keys: place at least one private key in ~/.ssh/id_*"

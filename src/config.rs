@@ -192,7 +192,17 @@ pub struct Bucket {
     pub versioned: bool,
     pub by_host: bool,
     pub extension: String,
-    pub validator: Validator,
+    #[serde(
+        deserialize_with = "deserialize_validator",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub validator: Option<Validator>,
+}
+
+fn deserialize_validator<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Validator>, D::Error> {
+    Validator::deserialize(deserializer).map(Some)
 }
 
 impl Bucket {
@@ -294,6 +304,16 @@ impl Server {
         }
     }
 
+    pub(crate) fn require_writable_validators(&self) -> Result<()> {
+        for (name, bucket) in &self.buckets {
+            ensure!(
+                !bucket.writable() || bucket.validator.is_some(),
+                "config: rw bucket {name:?} requires validator"
+            );
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(!self.ssh_listen.is_empty(), "config: sshListen is required");
         self.ssh_endpoint().context("config")?;
@@ -338,14 +358,9 @@ impl Server {
                     "config: rw bucket {name:?} extension {:?} must be a safe filename suffix",
                     bucket.extension
                 );
-                ensure!(
-                    bucket.validator.known(),
-                    "config: rw bucket {name:?} validator {:?} must be one of {:?}",
-                    bucket.validator.as_str(),
-                    Validator::NAMES
-                );
             }
         }
+        self.require_writable_validators()?;
         if !self.exec_bucket.is_empty() {
             let bucket = self.buckets.get(&self.exec_bucket).with_context(|| {
                 format!(
@@ -601,7 +616,11 @@ mod tests {
         .unwrap();
         fs::write(roots[1].join("config.yaml"), "sshListen: ':2'\n").unwrap();
         fs::write(roots[2].join("config.yaml"), "sshListen: ':3'\n").unwrap();
-        fs::write(roots[2].join("config.d/20-last.yml"), "sshListen: ':5'\n").unwrap();
+        fs::write(
+            roots[2].join("config.d/20-last.yml"),
+            "sshListen: ':5'\nbuckets: {metrics: {validator: none}}",
+        )
+        .unwrap();
         fs::write(roots[2].join("config.d/10-first.yaml"), "sshListen: ':4'\nbuckets: {metrics: {path: /data/metrics, mode: rw, extension: yaml, validator: yaml}}").unwrap();
         fs::write(roots[2].join("config.d/00-ignore.txt"), "unknown: ignored").unwrap();
         fs::create_dir(roots[2].join("config.d/99-ignore.yaml")).unwrap();
@@ -614,6 +633,8 @@ mod tests {
         assert_eq!(server.ssh_listen, ":5");
         assert_eq!(server.buckets.len(), 2);
         assert!(server.buckets["metrics"].writable());
+        assert_eq!(server.buckets["metrics"].validator, Some(Validator::None));
+        assert_eq!(server.buckets["metrics"].extension, "yaml");
         let override_path = dir.path().join("override");
         fs::write(&override_path, "sshListen: ':6'").unwrap();
         let server: Server =
@@ -839,7 +860,7 @@ mod tests {
         };
         cfg.buckets.insert("data".into(), bucket.clone());
         assert!(cfg.validate().is_err());
-        bucket.validator = Validator::Yaml;
+        bucket.validator = Some(Validator::Yaml);
         for extension in [
             "../x", "/x", ".", "..", "a/b", "x..", "a\\b", "a.", "_a", "a-", "a..b", "",
         ] {
@@ -967,6 +988,35 @@ mod tests {
         cfg.validate().unwrap();
         assert_eq!(cfg.buckets["1"].path, Path::new("true"));
         assert!(!cfg.buckets["1"].versioned);
+    }
+
+    #[test]
+    fn validator_config_requires_a_known_scalar_when_present() {
+        for mode in ["ro", "rw"] {
+            for value in [
+                "unknown",
+                "JSON",
+                "null",
+                "false",
+                "0",
+                "[json]",
+                "{json: null}",
+                "!json null",
+            ] {
+                let input = format!(
+                    "buckets: {{b: {{path: /data, mode: {mode}, extension: bin, validator: {value}}}}}"
+                );
+                assert!(decode::<Server>(mapping(&input)).is_err(), "{input}");
+            }
+        }
+
+        let cfg: Server = decode(mapping(
+            "sshListen: ':22'\nallowAnonymous: true\nbuckets: {read: {path: /data}, write: {path: /data, mode: rw, extension: bin, validator: none}}",
+        ))
+        .unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.buckets["read"].validator, None);
+        assert_eq!(cfg.buckets["write"].validator, Some(Validator::None));
     }
 
     #[test]

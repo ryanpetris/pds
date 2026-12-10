@@ -6,7 +6,6 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
@@ -142,24 +141,13 @@ fn load_identities(paths: &[String]) -> Result<Vec<Arc<PrivateKey>>> {
         paths
             .iter()
             .map(|path| {
-                let path = expand_home(path);
+                let path = config::expand_user(path).with_context(|| format!("identity {path}"))?;
                 keys::load_private_key(&path)
                     .with_context(|| format!("identity {}", path.display()))
             })
             .collect::<Result<Vec<_>>>()?
     };
     Ok(signers.into_iter().map(Arc::new).collect())
-}
-
-fn expand_home(path: &str) -> PathBuf {
-    let home = || PathBuf::from(env::var_os("HOME").unwrap_or_default());
-    if path == "~" {
-        home()
-    } else if let Some(rest) = path.strip_prefix("~/") {
-        home().join(rest)
-    } else {
-        path.into()
-    }
 }
 
 #[derive(Debug)]

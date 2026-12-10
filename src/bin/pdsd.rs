@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 
 use anyhow::{Context, bail};
-use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::aot;
 use pds::cli::{self, Completion, Shell};
@@ -30,17 +29,7 @@ enum Command {
 }
 
 fn main() {
-    let cli = match Cli::try_parse() {
-        Ok(cli) => cli,
-        Err(error) => {
-            let _ = error.print();
-            exit(if error.kind() == ErrorKind::DisplayHelp {
-                0
-            } else {
-                1
-            });
-        }
-    };
+    let cli = Cli::parse();
     let result = match cli.command {
         Some(Command::Completion(completion)) => write_completion(completion),
         None => serve(cli.config.as_deref(), &cli.ssh_dir),
@@ -88,6 +77,8 @@ fn serve(config: Option<&Path>, ssh_dir: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use clap::error::ErrorKind;
+
     use super::*;
 
     fn parse(args: &[&str]) -> std::result::Result<Cli, clap::Error> {

@@ -5,7 +5,6 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use clap::error::ErrorKind;
 use clap::{ArgMatches, Args, CommandFactory, Parser, Subcommand, ValueEnum, ValueHint};
 use clap_complete::engine::{ArgValueCompleter, CompletionCandidate};
 use clap_complete::env::{Bash, CompleteEnv, Fish, Powershell, Shells, Zsh};
@@ -24,13 +23,18 @@ const SHELLS: Shells<'static> = Shells(&[&Bash, &Zsh, &Fish, &Powershell]);
 /// server's host key and authenticates by public key.
 #[derive(Parser)]
 // A repeated option keeps its last value.
-#[command(name = "pds", args_override_self = true)]
+#[command(
+    name = "pds",
+    args_override_self = true,
+    subcommand_required = true,
+    arg_required_else_help = true
+)]
 struct Cli {
     /// Config file, merged at highest precedence
     #[arg(short, long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
     #[command(subcommand)]
-    command: Option<Command>,
+    command: Command,
 }
 
 #[derive(Subcommand)]
@@ -117,18 +121,10 @@ pub fn run() -> i32 {
         Ok(cli) => cli,
         Err(error) => {
             let _ = error.print();
-            return if error.kind() == ErrorKind::DisplayHelp {
-                0
-            } else {
-                1
-            };
+            return error.exit_code();
         }
     };
-    let Some(command) = cli.command else {
-        let _ = Cli::command().write_help(&mut io::stderr());
-        return 2;
-    };
-    match execute(command, cli.config.as_deref()).and_then(|code| {
+    match execute(cli.command, cli.config.as_deref()).and_then(|code| {
         Stdout.flush()?;
         Ok(code)
     }) {
@@ -367,6 +363,7 @@ mod tests {
     use std::collections::HashMap;
 
     use anyhow::anyhow;
+    use clap::error::ErrorKind;
 
     use super::*;
 
@@ -377,7 +374,7 @@ mod tests {
     fn exec_argv(args: &[&str]) -> (Option<PathBuf>, Vec<OsString>) {
         let cli = parse(args).unwrap();
         match cli.command {
-            Some(Command::Exec { argv }) => (cli.config, argv),
+            Command::Exec { argv } => (cli.config, argv),
             _ => panic!("{args:?} did not parse as exec"),
         }
     }
@@ -438,7 +435,7 @@ mod tests {
     #[test]
     fn output_forms() {
         let output = |args: &[&str]| match parse(args).unwrap().command {
-            Some(Command::Pull { output, .. }) => output,
+            Command::Pull { output, .. } => output,
             _ => panic!("{args:?} did not parse as pull"),
         };
         for args in [
@@ -490,7 +487,7 @@ mod tests {
         .unwrap();
         assert_eq!(cli.config, Some(PathBuf::from(&path)));
         match cli.command {
-            Some(Command::Pull { output, .. }) => assert_eq!(output, Some(PathBuf::from(&path))),
+            Command::Pull { output, .. } => assert_eq!(output, Some(PathBuf::from(&path))),
             _ => panic!("pull did not parse"),
         }
     }
@@ -498,26 +495,32 @@ mod tests {
     #[test]
     fn positionals_after_separator() {
         match parse(&["pull", "--", "scripts/-"]).unwrap().command {
-            Some(Command::Pull { path, output: None }) => assert_eq!(path, "scripts/-"),
+            Command::Pull { path, output: None } => assert_eq!(path, "scripts/-"),
             _ => panic!("pull did not parse"),
         }
         match parse(&["push", "--", "raw", "-upload"]).unwrap().command {
-            Some(Command::Push { bucket, file }) => {
+            Command::Push { bucket, file } => {
                 assert_eq!(bucket, "raw");
                 assert_eq!(file, Some(PathBuf::from("-upload")));
             }
             _ => panic!("push did not parse"),
         }
         match parse(&["push", "raw", "-"]).unwrap().command {
-            Some(Command::Push { file, .. }) => assert_eq!(file, Some(PathBuf::from("-"))),
+            Command::Push { file, .. } => assert_eq!(file, Some(PathBuf::from("-"))),
             _ => panic!("push did not parse"),
         }
     }
 
     #[test]
     fn parse_outcomes() {
-        assert!(parse(&[]).unwrap().command.is_none());
-        assert!(parse(&["-c", "f"]).unwrap().command.is_none());
+        assert_eq!(
+            parse(&[]).err().map(|e| e.kind()),
+            Some(ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand)
+        );
+        assert_eq!(
+            parse(&["-c", "f"]).err().map(|e| e.kind()),
+            Some(ErrorKind::MissingSubcommand)
+        );
         for args in [
             &["--help"][..],
             &["-h"],
@@ -549,7 +552,7 @@ mod tests {
         }
         assert!(parse(&["endpoint", "--ssh"]).is_ok());
         match parse(&["completion"]).unwrap().command {
-            Some(Command::Completion(Completion { shell: None })) => {}
+            Command::Completion(Completion { shell: None }) => {}
             _ => panic!("completion did not parse"),
         }
     }

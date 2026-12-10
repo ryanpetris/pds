@@ -1,6 +1,4 @@
 # Build and release output
-/pds
-/pdsd
 /bin/
 /target/
 /dist/

@@ -1,8 +1,6 @@
 # Keep .git for the package version derived by build-local.sh.
 
 # Build and release output
-/pds
-/pdsd
 /bin/
 /target/
 /dist/

@@ -894,6 +894,25 @@ class Compat(unittest.TestCase):
         self.assertGreater(result.returncode, 0, result.stderr)
 
 
+class CandidateClientCompat(Compat):
+    def test_tilde_identity_requires_home(self):
+        server = self.server()
+        config = self.config(server, identities=["~/.ssh/id_ed25519"])
+        ssh_dir = self.root / ".ssh"
+        ssh_dir.mkdir()
+        shutil.copyfile(self.client_key, ssh_dir / "id_ed25519")
+        for home in (None, ""):
+            with self.subTest(home=home):
+                env = self.env.copy()
+                if home is None:
+                    env.pop("HOME")
+                else:
+                    env["HOME"] = home
+                result = self.run_client("ls", config=config, env=env, code=None)
+                self.assertIn(b"identity ~/.ssh/id_ed25519", result.stderr)
+                self.assertIn(b"HOME is not defined", result.stderr)
+
+
 def binaries(required, optional):
     result = []
     for label, variable in (("candidate", required), ("reference", optional)):
@@ -916,9 +935,10 @@ def load_tests(loader, tests, pattern):
     servers = binaries("PDSD_BIN", "PDSD_REFERENCE_BIN")
     suite = unittest.TestSuite()
     for client_label, client_binary in clients:
+        base = CandidateClientCompat if client_label == "candidate" else Compat
         for server_label, server_binary in servers:
             case = type("Compat_" + client_label + "_client_" + server_label + "_server",
-                        (Compat,), dict(client_binary=client_binary, server_binary=server_binary,
+                        (base,), dict(client_binary=client_binary, server_binary=server_binary,
                                         reference=server_label == "reference"))
             suite.addTests(loader.loadTestsFromTestCase(case))
     return suite

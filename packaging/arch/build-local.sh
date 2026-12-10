@@ -51,8 +51,6 @@ tar --create --gzip --file "$tmp_tarball" \
 	--directory "$repo_root" \
 	--transform "s,^[.],pds-${pkgver}," \
 	--exclude='./.git' \
-	--exclude='./pds' \
-	--exclude='./pdsd' \
 	--exclude='./bin' \
 	--exclude='./target' \
 	--exclude='./dist' \

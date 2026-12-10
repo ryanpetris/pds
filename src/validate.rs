@@ -3,38 +3,27 @@ use std::io::{BufRead, BufReader, Read};
 use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase", try_from = "String")]
 pub enum Validator {
     None,
     Json,
     Jsonl,
     Yaml,
-    Unknown(String),
-}
-
-impl Default for Validator {
-    fn default() -> Self {
-        Self::Unknown(String::new())
-    }
 }
 
 impl Validator {
     pub const NAMES: [&'static str; 4] = ["none", "json", "jsonl", "yaml"];
 
-    pub fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             Self::None => "none",
             Self::Json => "json",
             Self::Jsonl => "jsonl",
             Self::Yaml => "yaml",
-            Self::Unknown(name) => name,
         }
-    }
-
-    pub fn known(&self) -> bool {
-        !matches!(self, Self::Unknown(_))
     }
 
     pub fn validate(&self, reader: impl Read) -> Result<()> {
@@ -69,7 +58,6 @@ impl Validator {
                 Ok(())
             }
             Self::Yaml => validate_yaml(reader).context("invalid yaml"),
-            Self::Unknown(name) => bail!("unknown validator {name:?}"),
         }
     }
 }
@@ -84,27 +72,20 @@ fn validate_yaml(mut reader: impl Read) -> Result<()> {
     Ok(())
 }
 
-impl From<&str> for Validator {
-    fn from(name: &str) -> Self {
-        match name {
-            "none" => Self::None,
-            "json" => Self::Json,
-            "jsonl" => Self::Jsonl,
-            "yaml" => Self::Yaml,
-            name => Self::Unknown(name.to_owned()),
-        }
-    }
-}
-
 impl FromStr for Validator {
     type Err = anyhow::Error;
 
     fn from_str(name: &str) -> Result<Self> {
-        let validator = Self::from(name);
-        if !validator.known() {
-            bail!("unknown validator {name:?}");
-        }
-        Ok(validator)
+        Ok(match name {
+            "none" => Self::None,
+            "json" => Self::Json,
+            "jsonl" => Self::Jsonl,
+            "yaml" => Self::Yaml,
+            _ => bail!(
+                "unknown validator {name:?}, expected one of {}",
+                Self::NAMES.join(", ")
+            ),
+        })
     }
 }
 
@@ -114,24 +95,12 @@ impl fmt::Display for Validator {
     }
 }
 
-impl Serialize for Validator {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
+impl TryFrom<String> for Validator {
+    type Error = anyhow::Error;
+
+    fn try_from(name: String) -> Result<Self> {
+        name.parse()
     }
-}
-
-impl<'de> Deserialize<'de> for Validator {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(Self::from(String::deserialize(deserializer)?.as_str()))
-    }
-}
-
-pub fn known(name: &str) -> bool {
-    Validator::from(name).known()
-}
-
-pub fn validate(name: &str, reader: impl Read) -> Result<()> {
-    Validator::from(name).validate(reader)
 }
 
 #[cfg(test)]
@@ -139,71 +108,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn validator_serde_uses_lowercase_strings() {
+        for (name, validator) in Validator::NAMES.into_iter().zip([
+            Validator::None,
+            Validator::Json,
+            Validator::Jsonl,
+            Validator::Yaml,
+        ]) {
+            assert_eq!(name.parse::<Validator>().unwrap(), validator);
+            let json = serde_json::to_string(name).unwrap();
+            assert_eq!(serde_json::to_string(&validator).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Validator>(&json).unwrap(), validator);
+        }
+    }
+
+    #[test]
     fn validators_match_document_contracts() {
-        for (name, data, valid) in [
-            ("none", "anything at all", true),
-            ("none", "", true),
-            ("yaml", "a: 1\nb: [1,2,3]\n", true),
-            ("yaml", "---\na: 1\n---\n- b\n- c\n", true),
-            ("yaml", "---\na: 1\n---\nb: [", false),
-            ("yaml", "---\na: 1\n...\n---\n@", false),
-            ("yaml", "---\na: 1\n---\nb: 1\nb: 2\n", false),
-            ("yaml", "'<<': text\n", true),
+        for (validator, data, valid) in [
+            (Validator::None, "anything at all", true),
+            (Validator::None, "", true),
+            (Validator::Yaml, "a: 1\nb: [1,2,3]\n", true),
+            (Validator::Yaml, "---\na: 1\n---\n- b\n- c\n", true),
+            (Validator::Yaml, "---\na: 1\n---\nb: [", false),
+            (Validator::Yaml, "---\na: 1\n...\n---\n@", false),
+            (Validator::Yaml, "---\na: 1\n---\nb: 1\nb: 2\n", false),
+            (Validator::Yaml, "'<<': text\n", true),
             (
-                "yaml",
+                Validator::Yaml,
                 "a: &a {key: first}\nb: &b {key: second}\nc: {<<: [*a, *b]}\n",
                 true,
             ),
-            ("yaml", "", true),
-            ("yaml", "foo: [bar", false),
-            ("yaml", "a: 1\na: 2", false),
-            ("json", "{\"a\":[1,2,3]}", true),
-            ("json", "{}\n", true),
-            ("json", "{\"a\":}", false),
-            ("json", "", false),
-            ("json", "{} {}", false),
-            ("json", "1 2", false),
-            ("json", "{}garbage", false),
-            ("jsonl", "{\"a\":1}\n{\"b\":2}\n", true),
-            ("jsonl", "{\"a\":1}", true),
-            ("jsonl", "{\"a\":1}\n\n{\"b\":2}", true),
-            ("jsonl", " \t\r\n{}\r\n\t\r\ntrue", true),
-            ("jsonl", "", false),
-            ("jsonl", "   \n", false),
-            ("jsonl", "\u{a0}{}\u{a0}\n", false),
-            ("jsonl", "{}\n\u{2003}\n", false),
-            ("jsonl", "{}\n\x0c\n", false),
-            ("jsonl", "{} {}\n", false),
-            ("jsonl", "{\n\"a\":1\n}\n", false),
-            ("jsonl", "{\n", false),
-            ("nope", "x", false),
+            (Validator::Yaml, "", true),
+            (Validator::Yaml, "foo: [bar", false),
+            (Validator::Yaml, "a: 1\na: 2", false),
+            (Validator::Json, "{\"a\":[1,2,3]}", true),
+            (Validator::Json, "{}\n", true),
+            (Validator::Json, "{\"a\":}", false),
+            (Validator::Json, "", false),
+            (Validator::Json, "{} {}", false),
+            (Validator::Json, "1 2", false),
+            (Validator::Json, "{}garbage", false),
+            (Validator::Jsonl, "{\"a\":1}\n{\"b\":2}\n", true),
+            (Validator::Jsonl, "{\"a\":1}", true),
+            (Validator::Jsonl, "{\"a\":1}\n\n{\"b\":2}", true),
+            (Validator::Jsonl, " \t\r\n{}\r\n\t\r\ntrue", true),
+            (Validator::Jsonl, "", false),
+            (Validator::Jsonl, "   \n", false),
+            (Validator::Jsonl, "\u{a0}{}\u{a0}\n", false),
+            (Validator::Jsonl, "{}\n\u{2003}\n", false),
+            (Validator::Jsonl, "{}\n\x0c\n", false),
+            (Validator::Jsonl, "{} {}\n", false),
+            (Validator::Jsonl, "{\n\"a\":1\n}\n", false),
+            (Validator::Jsonl, "{\n", false),
         ] {
             assert_eq!(
-                validate(name, data.as_bytes()).is_ok(),
+                validator.validate(data.as_bytes()).is_ok(),
                 valid,
-                "{name} {data:?}"
+                "{validator} {data:?}"
             );
         }
-        assert!(known("yaml") && known("jsonl") && !known("nope"));
     }
 
     #[test]
     fn jsonl_accepts_large_records() {
         let record = format!("\"{}\"\n", "x".repeat(128 * 1024));
-        validate("jsonl", record.as_bytes()).unwrap();
+        Validator::Jsonl.validate(record.as_bytes()).unwrap();
     }
 
     #[test]
     fn json_and_jsonl_share_parser_rules() {
         let nested = format!("{}0{}", "[".repeat(64), "]".repeat(64));
         let too_deep = nested.replace('0', &nested);
-        for name in ["json", "jsonl"] {
+        for validator in [Validator::Json, Validator::Jsonl] {
             for data in [
                 b"1e100".as_slice(),
                 b"\"\\ud801\\udc00\"",
                 nested.as_bytes(),
             ] {
-                validate(name, data).unwrap();
+                validator.validate(data).unwrap();
             }
             for data in [
                 b"1e1000".as_slice(),
@@ -212,7 +194,7 @@ mod tests {
                 b"{\"\xff\":0}",
                 too_deep.as_bytes(),
             ] {
-                assert!(validate(name, data).is_err(), "{name} {data:?}");
+                assert!(validator.validate(data).is_err(), "{validator} {data:?}");
             }
         }
     }
@@ -220,10 +202,16 @@ mod tests {
     #[test]
     fn yaml_uses_parser_limits_and_accepts_yaml_collection_keys() {
         let deep = format!("{}0{}", "[".repeat(256), "]".repeat(256));
-        assert!(validate("yaml", deep.as_bytes()).is_err());
-        validate("yaml", b"? [a, b]\n: value\n".as_slice()).unwrap();
-        validate("yaml", b"? {a: b}\n: value\n".as_slice()).unwrap();
-        assert!(validate("yaml", b"&a [*a]\n".as_slice()).is_err());
-        validate("yaml", b"value: !custom text\n".as_slice()).unwrap();
+        assert!(Validator::Yaml.validate(deep.as_bytes()).is_err());
+        Validator::Yaml
+            .validate(b"? [a, b]\n: value\n".as_slice())
+            .unwrap();
+        Validator::Yaml
+            .validate(b"? {a: b}\n: value\n".as_slice())
+            .unwrap();
+        assert!(Validator::Yaml.validate(b"&a [*a]\n".as_slice()).is_err());
+        Validator::Yaml
+            .validate(b"value: !custom text\n".as_slice())
+            .unwrap();
     }
 }

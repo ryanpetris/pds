@@ -12,12 +12,6 @@ use crate::config::ClientEntry;
 pub type TrustedSet = HashSet<KeyData>;
 pub type ClientHostMap = HashMap<KeyData, String>;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum AuthIdentity {
-    Anonymous,
-    Host(String),
-}
-
 #[derive(Clone, Debug)]
 pub enum AuthorizedKey {
     Public(PublicKey),
@@ -55,13 +49,6 @@ pub fn parse_authorized_key(input: &str) -> Result<AuthorizedKey> {
         _ => Ok(AuthorizedKey::Certificate(Box::new(
             Certificate::from_openssh(line).context("invalid OpenSSH public key or certificate")?,
         ))),
-    }
-}
-
-pub fn parse_public_key(line: &str) -> Result<PublicKey> {
-    match parse_authorized_key(line)? {
-        AuthorizedKey::Public(key) => Ok(key),
-        AuthorizedKey::Certificate(_) => bail!("expected a public key, got a certificate"),
     }
 }
 
@@ -165,7 +152,7 @@ mod tests {
         .to_openssh()
         .unwrap();
         let set = trusted_set(&[ed.clone(), "".into(), "  ".into()]).unwrap();
-        assert!(trusted(&set, &parse_public_key(&ed).unwrap()));
+        assert!(trusted(&set, &PublicKey::from_openssh(&ed).unwrap()));
         for lines in [
             vec![],
             vec!["  ".into()],
@@ -199,7 +186,7 @@ mod tests {
         .unwrap();
         assert_eq!(map.len(), 1);
         assert_eq!(
-            host_for(&map, &parse_public_key(&ed).unwrap()),
+            host_for(&map, &PublicKey::from_openssh(&ed).unwrap()),
             Some("second")
         );
         assert_eq!(warnings.len(), 1);
@@ -225,7 +212,7 @@ mod tests {
         let ed = key(Algorithm::Ed25519).public_key().to_openssh().unwrap();
         let set = trusted_set(std::slice::from_ref(&ed)).unwrap();
         for line in [ed.clone(), format!("\t{ed} comment words  \n")] {
-            assert!(trusted(&set, &parse_public_key(&line).unwrap()));
+            assert_eq!(trusted_set(&[line]).unwrap(), set);
         }
         for line in [
             format!("# comment\n{ed} comment words"),

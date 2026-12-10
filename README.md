@@ -30,9 +30,11 @@ two independent flags:
   `<path>/<host>/...`, keeping each host's destination directory (and versioned
   timestamps) separate.
 
-Writable buckets require an `extension` and a `validator` (`yaml` | `json` | `jsonl` |
-`none`), which runs server-side before data is published; invalid pushes fail without
-publishing.
+Read-only (`ro`) buckets may omit `validator`. Writable (`rw`) buckets require an
+`extension` and an explicit `validator` (`none`, `json`, `jsonl`, or `yaml`), which
+runs server-side before data is published. Invalid pushes fail without publishing. If
+`validator` is set on any bucket, including an `ro` bucket, an unknown or misspelled name
+fails config decoding.
 
 New storage files use `0666` and directories use `0777`, filtered through the
 daemon's umask.
@@ -175,6 +177,10 @@ ambiguous disconnect. If an upload's SFTP `CLOSE` reply is lost or times out, th
 may already have published the file. The client reports an unknown outcome, so check the
 destination before retrying.
 
+When `identities` is omitted, `pds` discovers keys from `~/.ssh/id_*`. Explicit
+`identities` entries equal to `~` or starting with `~/` require a nonempty `HOME` and
+expand against it; entries like `~other` are taken literally.
+
 ### `pdsd` server: `pds/server/config.yaml`
 
 ```yaml
@@ -241,6 +247,10 @@ after the `exec` script name is passed to the script untouched, including `--con
 For `pull`, `-o` or `--output` selects a local file. `pds push bucket -` reads stdin;
 `pds pull path -o -` writes a file named `-`. Use `--` to end option parsing before
 positional arguments, such as `pds push -- bucket -upload`.
+
+Running `pds` with no arguments prints help to stderr and exits `2`. Running `pdsd` with
+no arguments starts the daemon. For both binaries, explicit help exits `0`, CLI usage
+errors exit `2`, and ordinary command or runtime failures exit `1`.
 
 `pds exec <name> [args...]` pulls `<name>` from the exec bucket, writes it to a temp
 file with the execute bit set, and runs it with `argv[0]` = `<name>` and the given

@@ -52,7 +52,7 @@ impl Fixture {
                         by_host: true,
                         versioned: true,
                         extension: "json".into(),
-                        validator: Validator::Json,
+                        validator: Some(Validator::Json),
                     },
                 ),
                 (
@@ -63,7 +63,7 @@ impl Fixture {
                         by_host: false,
                         versioned: false,
                         extension: "bin".into(),
-                        validator: Validator::None,
+                        validator: Some(Validator::None),
                     },
                 ),
                 (
@@ -156,6 +156,18 @@ async fn connect(
     }
     let sftp = open_sftp(&client).await;
     (client, sftp)
+}
+
+#[test]
+fn constructor_rejects_writable_bucket_without_validator() {
+    let fixture = Fixture::new();
+    let mut config = (*fixture.server.config).clone();
+    config.buckets.get_mut("raw").unwrap().validator = None;
+    let error = Server::new(config, vec![key()]).err().unwrap();
+    assert_eq!(
+        error.to_string(),
+        "config: rw bucket \"raw\" requires validator"
+    );
 }
 
 #[test]
