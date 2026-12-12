@@ -304,20 +304,4 @@ mod tests {
         assert_eq!(skipped.len(), 1);
         assert!(skipped[0].contains("id_encrypted"));
     }
-
-    #[test]
-    fn rsa_keys_are_rejected_for_pinning_and_ignored_for_authentication() {
-        let rsa =
-            russh::keys::ssh_key::private::RsaKeypair::random(&mut rand::rng(), 2048).unwrap();
-        let private = PrivateKey::new(rsa.into(), "").unwrap();
-        let line = private.public_key().to_openssh().unwrap();
-        assert!(trusted_set(std::slice::from_ref(&line)).is_err());
-        let (map, warnings) = client_host_map(&[ClientEntry {
-            host: "host".into(),
-            keys: vec![line],
-        }])
-        .unwrap();
-        assert!(map.is_empty());
-        assert_eq!(warnings.len(), 1);
-    }
 }

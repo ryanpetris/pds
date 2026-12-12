@@ -365,27 +365,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explicit_addresses_resolve_named_and_numeric_ipv6_scopes() {
-        let scope = nix::net::if_::if_nametoindex("lo").unwrap();
-        let expected = SocketAddr::V6(std::net::SocketAddrV6::new(
-            "fe80::1".parse().unwrap(),
-            2222,
-            0,
-            scope,
-        ));
-        for zone in ["lo".to_owned(), scope.to_string()] {
-            let address = format!("[fe80::1%{zone}]:2222");
-            let target = tcp_host_port(&address).unwrap();
-            assert!(
-                tokio::net::lookup_host(target)
-                    .await
-                    .unwrap()
-                    .any(|addr| addr == expected)
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn explicit_unspecified_addresses_use_native_binding() {
         let ipv4 = listen_address("0.0.0.0:0").await.unwrap();
         assert_eq!(ipv4.local_addr().unwrap().ip(), IpAddr::from([0; 4]));

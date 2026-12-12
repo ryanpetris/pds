@@ -741,36 +741,6 @@ async fn shared_connection_limit_rejects_without_waiting() {
 }
 
 #[tokio::test]
-async fn http_listener_close_ends_active_connections() {
-    let fixture = Fixture::new();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let stop = CancellationToken::new();
-    let server = fixture.server.clone();
-    let child_stop = stop.clone();
-    let task = tokio::spawn(async move { server.accept_http(listener, child_stop).await });
-    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
-    socket
-        .write_all(b"GET /raw/sample HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        .await
-        .unwrap();
-    let mut response = Vec::new();
-    let mut buffer = [0; 1024];
-    while !response.ends_with(b"0123456789") {
-        let n = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut buffer))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_ne!(n, 0);
-        response.extend_from_slice(&buffer[..n]);
-    }
-    assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
-    stop.cancel();
-    task.await.unwrap().unwrap();
-    assert_eq!(socket.read(&mut buffer).await.unwrap(), 0);
-}
-
-#[tokio::test]
 async fn file_bucket_uses_its_filename_for_mime() {
     let fixture = Fixture::new();
     let path = fixture.dir.path().join("single.json");

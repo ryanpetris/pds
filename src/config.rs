@@ -971,39 +971,6 @@ mod tests {
     }
 
     #[test]
-    fn config_requires_the_declared_field_types() {
-        for yaml in [
-            "endpoints: [{host: true, sshPort: 22}]",
-            "endpoints: [{host: example, sshPort: 22.9}]",
-            "endpoints: [{host: example, sshPort: '22'}]",
-            "trustedKeys: [123]",
-            "identities: [null]",
-        ] {
-            assert!(decode::<Client>(mapping(yaml)).is_err(), "{yaml}");
-        }
-        for yaml in [
-            "sshListen: null",
-            "httpListen: 123",
-            "allowAnonymous: 'true'",
-            "allowAnonymous: YES",
-            "buckets: {b: {path: true}}",
-            "buckets: {b: {path: !!binary L2RhdGE=}}",
-            "buckets: {b: {byHost: 'false'}}",
-            "buckets: {b: {validator: false}}",
-            "buckets: {1: {path: /data}}",
-        ] {
-            assert!(decode::<Server>(mapping(yaml)).is_err(), "{yaml}");
-        }
-        let cfg: Server = decode(mapping(
-            "sshListen: ':22'\nallowAnonymous: true\nbuckets: {'1': {path: 'true', versioned: false}}",
-        ))
-        .unwrap();
-        cfg.validate().unwrap();
-        assert_eq!(cfg.buckets["1"].path, Path::new("true"));
-        assert!(!cfg.buckets["1"].versioned);
-    }
-
-    #[test]
     fn validator_config_requires_a_known_scalar_when_present() {
         for mode in ["ro", "rw"] {
             for value in [

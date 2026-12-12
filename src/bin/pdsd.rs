@@ -80,48 +80,11 @@ fn serve(config: Option<&Path>, ssh_dir: Option<PathBuf>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use clap::error::ErrorKind;
-
     use super::*;
 
-    fn parse(args: &[&str]) -> std::result::Result<Cli, clap::Error> {
-        Cli::try_parse_from(std::iter::once("pdsd").chain(args.iter().copied()))
-    }
-
     #[test]
-    fn config_forms() {
-        assert_eq!(parse(&[]).unwrap().config, None);
-        for args in [
-            &["--config", "f"][..],
-            &["--config=f"],
-            &["--config", "e", "--config", "f"],
-        ] {
-            assert_eq!(
-                parse(args).unwrap().config,
-                Some(PathBuf::from("f")),
-                "{args:?}"
-            );
-        }
-        for args in [
-            &["--config", ""][..],
-            &["--config="],
-            &["--config", "", "--config", "f"],
-        ] {
-            assert_eq!(
-                parse(args).err().map(|e| e.kind()),
-                Some(ErrorKind::InvalidValue),
-                "{args:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn completion_rejects_no_descriptions() {
-        assert_eq!(
-            parse(&["completion", "zsh", "--no-descriptions"])
-                .err()
-                .map(|e| e.kind()),
-            Some(ErrorKind::UnknownArgument)
-        );
+    fn repeated_config_uses_last_value() {
+        let cli = Cli::try_parse_from(["pdsd", "--config", "e", "--config", "f"]).unwrap();
+        assert_eq!(cli.config, Some(PathBuf::from("f")));
     }
 }

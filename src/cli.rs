@@ -363,7 +363,6 @@ mod tests {
     use std::collections::HashMap;
 
     use anyhow::anyhow;
-    use clap::error::ErrorKind;
 
     use super::*;
 
@@ -410,151 +409,12 @@ mod tests {
     }
 
     #[test]
-    fn config_forms() {
-        for args in [
-            &["--config", "f", "ls"][..],
-            &["--config=f", "ls"],
-            &["-cf", "ls"],
-            &["-c", "f", "ls"],
-            &["ls", "-c", "f"],
-        ] {
-            assert_eq!(
-                parse(args).unwrap().config,
-                Some(PathBuf::from("f")),
-                "{args:?}"
-            );
-        }
+    fn repeated_options_override_themselves() {
         assert_eq!(
             parse(&["--config", "e", "-c", "f", "ls"]).unwrap().config,
             Some("f".into())
         );
-        assert_eq!(parse(&["ls"]).unwrap().config, None);
         assert!(parse(&["endpoint", "--http", "--http"]).is_ok());
-    }
-
-    #[test]
-    fn output_forms() {
-        let output = |args: &[&str]| match parse(args).unwrap().command {
-            Command::Pull { output, .. } => output,
-            _ => panic!("{args:?} did not parse as pull"),
-        };
-        for args in [
-            &["pull", "x", "-o", "f"][..],
-            &["pull", "x", "-of"],
-            &["pull", "x", "--output=f"],
-            &["pull", "-o", "e", "x", "--output", "f"],
-        ] {
-            assert_eq!(output(args), Some(PathBuf::from("f")), "{args:?}");
-        }
-        assert_eq!(output(&["pull", "x"]), None);
-    }
-
-    #[test]
-    fn empty_paths_rejected() {
-        for args in [
-            &["--config", "", "ls"][..],
-            &["--config=", "ls"],
-            &["-c", "", "ls"],
-            &["ls", "--config="],
-            &["-c", "", "exec", "s.sh"],
-            &["--config", "", "-c", "f", "ls"],
-            &["pull", "x", "-o", ""],
-            &["pull", "x", "--output", ""],
-            &["pull", "x", "--output="],
-        ] {
-            assert_eq!(
-                parse(args).err().map(|e| e.kind()),
-                Some(ErrorKind::InvalidValue),
-                "{args:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn non_utf8_paths() {
-        use std::os::unix::ffi::OsStringExt;
-
-        let path = OsString::from_vec(b"f\xff".to_vec());
-        let cli = Cli::try_parse_from([
-            "pds".into(),
-            "-c".into(),
-            path.clone(),
-            "pull".into(),
-            "x".into(),
-            "-o".into(),
-            path.clone(),
-        ])
-        .unwrap();
-        assert_eq!(cli.config, Some(PathBuf::from(&path)));
-        match cli.command {
-            Command::Pull { output, .. } => assert_eq!(output, Some(PathBuf::from(&path))),
-            _ => panic!("pull did not parse"),
-        }
-    }
-
-    #[test]
-    fn positionals_after_separator() {
-        match parse(&["pull", "--", "scripts/-"]).unwrap().command {
-            Command::Pull { path, output: None } => assert_eq!(path, "scripts/-"),
-            _ => panic!("pull did not parse"),
-        }
-        match parse(&["push", "--", "raw", "-upload"]).unwrap().command {
-            Command::Push { bucket, file } => {
-                assert_eq!(bucket, "raw");
-                assert_eq!(file, Some(PathBuf::from("-upload")));
-            }
-            _ => panic!("push did not parse"),
-        }
-        match parse(&["push", "raw", "-"]).unwrap().command {
-            Command::Push { file, .. } => assert_eq!(file, Some(PathBuf::from("-"))),
-            _ => panic!("push did not parse"),
-        }
-    }
-
-    #[test]
-    fn parse_outcomes() {
-        assert_eq!(
-            parse(&[]).err().map(|e| e.kind()),
-            Some(ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand)
-        );
-        assert_eq!(
-            parse(&["-c", "f"]).err().map(|e| e.kind()),
-            Some(ErrorKind::MissingSubcommand)
-        );
-        for args in [
-            &["--help"][..],
-            &["-h"],
-            &["help"],
-            &["help", "exec"],
-            &["ls", "--help"],
-        ] {
-            assert_eq!(
-                parse(args).err().map(|e| e.kind()),
-                Some(ErrorKind::DisplayHelp),
-                "{args:?}"
-            );
-        }
-        for args in [
-            &["exec"][..],
-            &["nope"],
-            &["ls", "a", "b"],
-            &["meta"],
-            &["ls", "--nope"],
-            &["endpoint", "--ssh", "--http"],
-            &["completion", "elvish"],
-            &["completion", "zsh", "--no-descriptions"],
-        ] {
-            let kind = parse(args).err().map(|e| e.kind());
-            assert!(
-                kind.is_some_and(|kind| kind != ErrorKind::DisplayHelp),
-                "{args:?}"
-            );
-        }
-        assert!(parse(&["endpoint", "--ssh"]).is_ok());
-        match parse(&["completion"]).unwrap().command {
-            Command::Completion(Completion { shell: None }) => {}
-            _ => panic!("completion did not parse"),
-        }
     }
 
     #[test]

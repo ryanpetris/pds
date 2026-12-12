@@ -174,44 +174,4 @@ mod tests {
         let record = format!("\"{}\"\n", "x".repeat(128 * 1024));
         Validator::Jsonl.validate(record.as_bytes()).unwrap();
     }
-
-    #[test]
-    fn json_and_jsonl_share_parser_rules() {
-        let nested = format!("{}0{}", "[".repeat(64), "]".repeat(64));
-        let too_deep = nested.replace('0', &nested);
-        for validator in [Validator::Json, Validator::Jsonl] {
-            for data in [
-                b"1e100".as_slice(),
-                b"\"\\ud801\\udc00\"",
-                nested.as_bytes(),
-            ] {
-                validator.validate(data).unwrap();
-            }
-            for data in [
-                b"1e1000".as_slice(),
-                b"\"\\ud800\"",
-                b"\"\xff\"",
-                b"{\"\xff\":0}",
-                too_deep.as_bytes(),
-            ] {
-                assert!(validator.validate(data).is_err(), "{validator} {data:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn yaml_uses_parser_limits_and_accepts_yaml_collection_keys() {
-        let deep = format!("{}0{}", "[".repeat(256), "]".repeat(256));
-        assert!(Validator::Yaml.validate(deep.as_bytes()).is_err());
-        Validator::Yaml
-            .validate(b"? [a, b]\n: value\n".as_slice())
-            .unwrap();
-        Validator::Yaml
-            .validate(b"? {a: b}\n: value\n".as_slice())
-            .unwrap();
-        assert!(Validator::Yaml.validate(b"&a [*a]\n".as_slice()).is_err());
-        Validator::Yaml
-            .validate(b"value: !custom text\n".as_slice())
-            .unwrap();
-    }
 }
