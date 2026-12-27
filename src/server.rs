@@ -16,6 +16,7 @@ mod tests;
 use anyhow::{Context, ensure};
 use russh::{Channel, ChannelId, server as ssh};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     net::{Shutdown, SocketAddr},
     sync::Arc,
@@ -43,32 +44,23 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn new(config: config::Server, signers: Vec<keys::PrivateKey>) -> Result<Self> {
+    pub fn new(config: config::Server, mut signers: Vec<keys::PrivateKey>) -> Result<Self> {
         config.require_writable_validators()?;
+        signers.retain(|key| !key.is_encrypted() && keys::supported(key.public_key()));
         ensure!(
             !signers.is_empty(),
-            "no host keys: place at least one private key in ~/.ssh/id_*"
+            "no usable host keys: place a supported private key in ~/.ssh/id_*"
         );
-        let mut host_key = None;
-        for key in signers {
-            if key.algorithm() == keys::Algorithm::Ed25519 {
-                host_key = Some(key);
-            } else {
-                eprintln!("pdsd: ignoring non-ed25519 host key ({})", key.algorithm());
-            }
-        }
-        let host_key = host_key
-            .context("no ed25519 host keys: place an ed25519 private key in ~/.ssh/id_*")?;
         let (hosts, warnings) = keys::client_host_map(&config.authorized_keys)?;
         for warning in warnings {
             eprintln!("pdsd: {warning}");
         }
         ensure!(
             !hosts.is_empty() || config.allow_anonymous,
-            "authorizedKeys has no usable ed25519 keys and allowAnonymous is false"
+            "authorizedKeys has no usable keys and allowAnonymous is false"
         );
         if !config.authorized_keys.is_empty() && hosts.is_empty() {
-            eprintln!("pdsd: no usable ed25519 authorizedKeys; serving anonymous (read-only) only");
+            eprintln!("pdsd: no usable authorizedKeys; serving anonymous (read-only) only");
         }
         ensure!(
             config.http_listen.is_empty() || config.allow_anonymous,
@@ -82,7 +74,11 @@ impl Server {
             methods.push(russh::MethodKind::None);
         }
         let ssh = ssh::Config {
-            keys: vec![host_key],
+            keys: signers,
+            preferred: russh::Preferred {
+                key: Cow::Borrowed(keys::SIGNATURES),
+                ..Default::default()
+            },
             methods,
             auth_rejection_time: Duration::ZERO,
             inactivity_timeout: None,
@@ -238,7 +234,9 @@ impl ssh::Handler for Ssh {
         offer: ssh::PublicKeyOffer<'_>,
     ) -> Result<ssh::Auth, Self::Error> {
         Ok(
-            if keys::host_for(&self.server.hosts, offer.public_key).is_some() {
+            if keys::SIGNATURES.contains(offer.algorithm)
+                && keys::host_for(&self.server.hosts, offer.public_key).is_some()
+            {
                 ssh::Auth::Accept
             } else {
                 ssh::Auth::reject()
@@ -252,7 +250,9 @@ impl ssh::Handler for Ssh {
         key: ssh::VerifiedPublicKey<'_>,
     ) -> Result<ssh::Auth, Self::Error> {
         Ok(
-            if let Some(host) = keys::host_for(&self.server.hosts, key.public_key) {
+            if keys::SIGNATURES.contains(key.algorithm)
+                && let Some(host) = keys::host_for(&self.server.hosts, key.public_key)
+            {
                 self.host = Some(host.to_owned());
                 ssh::Auth::Accept
             } else {

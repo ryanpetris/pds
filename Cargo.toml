@@ -21,6 +21,7 @@ russh = { version = "=0.66.1", default-features = false, features = [
     "kex-mlkem",
     "key-ecdsa",
     "key-encryption",
+    "key-mldsa",
     "key-rsa",
     "ring",
 ] }

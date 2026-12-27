@@ -87,9 +87,9 @@ def without_home(env, value):
     return env
 
 
-def generate_key(path):
+def generate_key(path, algorithm="ed25519"):
     path.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "compat",
+    subprocess.run(["ssh-keygen", "-q", "-t", algorithm, "-N", "", "-C", "compat",
                     "-f", str(path)], check=True, capture_output=True, timeout=10)
     return path.with_suffix(".pub").read_text(encoding="ascii").strip()
 
@@ -963,6 +963,29 @@ class Compat(unittest.TestCase):
 
 
 class CandidateClientCompat(Compat):
+    def test_mixed_host_keys_and_identity_order(self):
+        if self.reference:
+            self.skipTest("candidate SSH key selection")
+        ssh_dir = Path(self.env["HOME"]) / ".ssh"
+        rsa = ssh_dir / "id_a"
+        rsa_public = generate_key(rsa, "rsa")
+        ed = ssh_dir / "id_z"
+        shutil.copyfile(self.client_key, ed)
+        server = Server(self, authorized=[dict(host="rsa", keys=[rsa_public]),
+                                          dict(host="ed", keys=[self.client_public])])
+        ec_public = generate_key(server.ssh_dir / "id_ecdsa", "ecdsa")
+        rsa_host = generate_key(server.ssh_dir / "id_rsa", "rsa")
+        server.start()
+        for pins, identities, host in [([rsa_host], [], "ed"),
+                                       ([ec_public], [str(rsa), str(ed)], "rsa")]:
+            config = self.config(server, trustedKeys=pins, identities=identities)
+            self.run_client("push", "hosts", data=b"selected", config=config)
+            self.assertEqual((server.buckets["hosts"] / host / "latest.txt").read_bytes(),
+                             b"selected")
+        config = self.config(server, trustedKeys=[rsa_host, self.other_public])
+        result = self.run_client("ls", config=config, code=None)
+        self.assertIn(b"untrusted server host key", result.stderr)
+
     def test_identity_selection_without_home(self):
         server = self.server()
         discovery = self.config(server, identities=[])
@@ -1013,7 +1036,7 @@ def binaries(required, optional):
 
 def load_tests(loader, tests, pattern):
     if not shutil.which("ssh-keygen"):
-        raise SystemExit("ssh-keygen is required to generate disposable Ed25519 keys")
+        raise SystemExit("ssh-keygen is required to generate disposable SSH keys")
     clients = binaries("PDS_BIN", "PDS_REFERENCE_BIN")
     servers = binaries("PDSD_BIN", "PDSD_REFERENCE_BIN")
     suite = unittest.TestSuite()

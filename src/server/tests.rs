@@ -184,11 +184,11 @@ fn host_keys_and_anonymous_configuration() {
         ..Default::default()
     };
     assert!(Server::new(config.clone(), vec![]).is_err());
-    assert!(Server::new(config.clone(), vec![ec.clone()]).is_err());
-    let last = key();
-    let server = Server::new(config.clone(), vec![key(), ec.clone(), last.clone()]).unwrap();
-    assert_eq!(server.ssh.keys.len(), 1);
-    assert_eq!(server.ssh.keys[0].public_key(), last.public_key());
+    assert!(Server::new(config.clone(), vec![ec.clone()]).is_ok());
+    let encrypted = key().encrypt(&mut rand::rng(), "secret").unwrap();
+    let ed = key();
+    let server = Server::new(config.clone(), vec![encrypted, ec.clone(), ed.clone()]).unwrap();
+    assert_eq!(server.ssh.keys, [ec.clone(), ed]);
     assert_eq!(server.ssh.inactivity_timeout, None);
     let mut config = config::Server {
         authorized_keys: vec![ClientEntry {
@@ -199,7 +199,42 @@ fn host_keys_and_anonymous_configuration() {
     };
     assert!(Server::new(config.clone(), vec![key()]).is_ok());
     config.allow_anonymous = false;
+    assert!(Server::new(config.clone(), vec![key()]).is_ok());
+    config.authorized_keys.clear();
     assert!(Server::new(config, vec![key()]).is_err());
+}
+
+#[tokio::test]
+async fn rsa_login_requires_sha2() {
+    use russh::keys::{HashAlg, ssh_key::private::RsaKeypair};
+
+    let rsa = Arc::new(PrivateKey::from(
+        RsaKeypair::random(&mut rand::rng(), 2048).unwrap(),
+    ));
+    let mut fixture = Fixture::new();
+    let mut config = (*fixture.server.config).clone();
+    config.authorized_keys[0].keys = vec![rsa.public_key().to_openssh().unwrap()];
+    fixture.server = Server::new(config, vec![key()]).unwrap();
+    let (addr, stop, task) = fixture.start().await;
+    for hash in [Some(HashAlg::Sha512), Some(HashAlg::Sha256)] {
+        let mut client = connect_client(&fixture, addr).await;
+        assert!(
+            !client
+                .authenticate_publickey("pds", PrivateKeyWithHashAlg::new(rsa.clone(), None))
+                .await
+                .unwrap()
+                .success()
+        );
+        assert!(
+            client
+                .authenticate_publickey("pds", PrivateKeyWithHashAlg::new(rsa.clone(), hash))
+                .await
+                .unwrap()
+                .success()
+        );
+    }
+    stop.cancel();
+    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]

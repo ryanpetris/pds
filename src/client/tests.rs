@@ -1,4 +1,5 @@
 use super::*;
+use russh::keys::Algorithm;
 use russh::{Channel, ChannelId, server};
 use russh_sftp::protocol::{Data, Handle as FileHandle, Name, Status, Version};
 use russh_sftp::server::StatusReply;
@@ -869,13 +870,15 @@ impl NativeServer {
     }
 
     fn start() -> Self {
+        Self::with_keys(private_key(), private_key())
+    }
+
+    fn with_keys(host: PrivateKey, identity: PrivateKey) -> Self {
         let root = tempfile::tempdir().unwrap();
         let path = root.path();
         for name in ["scripts", "raw", "json", "hosts", "versioned"] {
             fs::create_dir_all(path.join(name)).unwrap();
         }
-        let host = private_key();
-        let identity = private_key();
         write_key(&path.join("identity"), &identity);
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
         let listener = runtime
@@ -923,6 +926,17 @@ impl NativeServer {
             thread: Some(thread),
             config,
         }
+    }
+}
+
+#[test]
+fn hybrid_host_and_identity_keys() {
+    for algorithm in [Algorithm::MlDsa44Ed25519, Algorithm::MlDsa87P384] {
+        let host = PrivateKey::random(&mut rand::rng(), algorithm.clone()).unwrap();
+        let identity = PrivateKey::random(&mut rand::rng(), algorithm).unwrap();
+        let server = NativeServer::with_keys(host, identity);
+        let client = Client::dial(&server.config).unwrap();
+        client.push("raw", &mut &b"authenticated"[..]).unwrap();
     }
 }
 

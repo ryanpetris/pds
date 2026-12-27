@@ -9,6 +9,8 @@
 - Config loading for `pds` and `pdsd` reads the vendor (`/usr/lib/pds/<role>`) and system (`/etc/pds/<role>`) tiers plus an optional per-user tier. When `XDG_CONFIG_HOME` is nonempty, the per-user tier is `$XDG_CONFIG_HOME/pds/<role>`. When `XDG_CONFIG_HOME` is unset or empty and `HOME` is nonempty, it is `$HOME/.config/pds/<role>`. When both are unset or empty, the per-user tier is now omitted. Previously, `pds` and `pdsd` read a relative `.config/pds/<role>` directory. An explicit `--config FILE` is still merged last at the highest precedence, and a missing explicit file is an error.
 - `scripts/build-release.sh` remaps Cargo source paths using `CARGO_HOME` when nonempty, falling back to `$HOME/.cargo` when `HOME` is nonempty. It now requires at least one of `CARGO_HOME` or `HOME` to be nonempty.
 - Server bucket `validator` configuration is now decoded strictly as `none`, `json`, `jsonl`, or `yaml`. Read-only (`ro`) buckets may omit `validator`, writable (`rw`) buckets require an explicit value, and unknown or misspelled names fail config decoding even on `ro` buckets. Writable bucket `.meta` validator names are unchanged.
+- PDS uses ordinary OpenSSH public keys and a fixed SSH signature preference order across ML-DSA, ECDSA, Ed25519, and SHA-2 RSA, listed in `README.md`. RSA public keys use the `ssh-rsa` file label, RSA signatures require SHA-2, and PDS disables DSA and RSA/SHA-1 signatures.
+- `pds` offers only host key algorithms represented by `trustedKeys`. `pdsd` offers all usable host key types. Among keys of the same type, it presents the largest RSA key or the first key by filename for equal sizes and other types.
 
 ## Rust API Migration
 

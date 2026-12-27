@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -5,12 +6,56 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use russh::keys::ssh_key::public::KeyData;
 pub use russh::keys::{Algorithm, Certificate, PrivateKey, PublicKey};
+use russh::keys::{EcdsaCurve, HashAlg};
 
 use crate::config::ClientEntry;
 use crate::paths;
 
 pub type TrustedSet = HashSet<KeyData>;
 pub type ClientHostMap = HashMap<KeyData, String>;
+
+pub(crate) const SIGNATURES: &[Algorithm] = &[
+    Algorithm::MlDsa87P384,
+    Algorithm::MlDsa44Ed25519,
+    Algorithm::Ecdsa {
+        curve: EcdsaCurve::NistP521,
+    },
+    Algorithm::Ecdsa {
+        curve: EcdsaCurve::NistP384,
+    },
+    Algorithm::Ed25519,
+    Algorithm::Ecdsa {
+        curve: EcdsaCurve::NistP256,
+    },
+    Algorithm::Rsa {
+        hash: Some(HashAlg::Sha512),
+    },
+    Algorithm::Rsa {
+        hash: Some(HashAlg::Sha256),
+    },
+];
+
+// An RSA key carries no hash choice. The signature algorithm supplies it.
+fn matches_key(signature: &Algorithm, key: &KeyData) -> bool {
+    match signature {
+        Algorithm::Rsa { .. } => key.is_rsa(),
+        _ => *signature == key.algorithm(),
+    }
+}
+
+pub(crate) fn supported(key: &PublicKey) -> bool {
+    SIGNATURES
+        .iter()
+        .any(|alg| matches_key(alg, key.key_data()))
+}
+
+pub(crate) fn host_algorithms(trusted: &TrustedSet) -> Vec<Algorithm> {
+    SIGNATURES
+        .iter()
+        .filter(|alg| trusted.iter().any(|key| matches_key(alg, key)))
+        .cloned()
+        .collect()
+}
 
 #[derive(Clone, Debug)]
 pub enum AuthorizedKey {
@@ -19,9 +64,9 @@ pub enum AuthorizedKey {
 }
 
 impl AuthorizedKey {
-    fn ed25519(&self) -> Option<&PublicKey> {
+    fn supported_key(&self) -> Option<&PublicKey> {
         match self {
-            Self::Public(key) if key.algorithm() == Algorithm::Ed25519 => Some(key),
+            Self::Public(key) if supported(key) => Some(key),
             _ => None,
         }
     }
@@ -56,9 +101,9 @@ pub fn trusted_set(lines: &[String]) -> Result<TrustedSet> {
     let mut set = TrustedSet::new();
     for line in lines.iter().filter(|line| !line.trim().is_empty()) {
         let parsed = parse_authorized_key(line).with_context(|| format!("trusted key {line:?}"))?;
-        let key = parsed.ed25519().with_context(|| {
+        let key = parsed.supported_key().with_context(|| {
             format!(
-                "trusted key {line:?}: only ed25519 host keys are supported, got {}",
+                "trusted key {line:?}: unsupported host key type {}",
                 parsed.algorithm()
             )
         })?;
@@ -81,11 +126,11 @@ pub fn client_host_map(entries: &[ClientEntry]) -> Result<(ClientHostMap, Vec<St
         for line in entry.keys.iter().filter(|line| !line.trim().is_empty()) {
             let parsed = parse_authorized_key(line)
                 .with_context(|| format!("authorizedKeys host {:?} key {line:?}", entry.host))?;
-            if let Some(key) = parsed.ed25519() {
+            if let Some(key) = parsed.supported_key() {
                 map.insert(key.key_data().clone(), entry.host.clone());
             } else {
                 warnings.push(format!(
-                    "authorizedKeys host {:?}: ignoring non-ed25519 key ({})",
+                    "authorizedKeys host {:?}: ignoring unsupported key ({})",
                     entry.host,
                     parsed.algorithm()
                 ));
@@ -102,6 +147,11 @@ pub fn host_for<'a>(map: &'a ClientHostMap, key: &PublicKey) -> Option<&'a str> 
 pub(crate) fn load_private_key(path: &Path) -> Result<PrivateKey> {
     let key = russh::keys::load_secret_key(path, None)?;
     ensure!(!key.is_encrypted(), "private key is passphrase protected");
+    ensure!(
+        supported(key.public_key()),
+        "unsupported key type {}",
+        key.algorithm()
+    );
     Ok(key)
 }
 
@@ -127,6 +177,11 @@ pub fn load_signers(dir: impl AsRef<Path>) -> Result<(Vec<PrivateKey>, Vec<Strin
             Err(error) => skipped.push(format!("{}: {error:#}", path.display())),
         }
     }
+    signers.sort_by_key(|key| {
+        let data = key.public_key().key_data();
+        let rank = SIGNATURES.iter().position(|alg| matches_key(alg, data));
+        (rank, Reverse(data.rsa().map(|rsa| rsa.key_size())))
+    });
     Ok((signers, skipped))
 }
 
@@ -143,32 +198,31 @@ mod tests {
     }
 
     #[test]
-    fn trusted_keys_only_accept_ed25519() {
-        let ed = key(Algorithm::Ed25519).public_key().to_openssh().unwrap();
-        let ec = key(Algorithm::Ecdsa {
-            curve: russh::keys::EcdsaCurve::NistP256,
-        })
-        .public_key()
-        .to_openssh()
+    fn trusted_keys_limit_host_algorithms_in_preference_order() {
+        let ed = key(Algorithm::Ed25519);
+        let hybrid = key(Algorithm::MlDsa44Ed25519);
+        let set = trusted_set(&[
+            ed.public_key().to_openssh().unwrap(),
+            "  ".into(),
+            hybrid.public_key().to_openssh().unwrap(),
+        ])
         .unwrap();
-        let set = trusted_set(&[ed.clone(), "".into(), "  ".into()]).unwrap();
-        assert!(trusted(&set, &PublicKey::from_openssh(&ed).unwrap()));
-        for lines in [
-            vec![],
-            vec!["  ".into()],
-            vec!["not-a-key".into()],
-            vec![ec.clone()],
-            vec![ed, ec],
-        ] {
+        assert!(trusted(&set, ed.public_key()));
+        assert!(trusted(&set, hybrid.public_key()));
+        assert_eq!(
+            host_algorithms(&set),
+            [Algorithm::MlDsa44Ed25519, Algorithm::Ed25519]
+        );
+        for lines in [vec![], vec!["  ".into()], vec!["not-a-key".into()]] {
             assert!(trusted_set(&lines).is_err());
         }
     }
 
     #[test]
-    fn authorized_keys_warn_and_last_host_wins() {
+    fn authorized_keys_accept_mixed_types_and_last_host_wins() {
         let ed = key(Algorithm::Ed25519).public_key().to_openssh().unwrap();
         let ec = key(Algorithm::Ecdsa {
-            curve: russh::keys::EcdsaCurve::NistP256,
+            curve: EcdsaCurve::NistP256,
         })
         .public_key()
         .to_openssh()
@@ -184,20 +238,15 @@ mod tests {
             },
         ])
         .unwrap();
-        assert_eq!(map.len(), 1);
+        assert!(warnings.is_empty());
         assert_eq!(
             host_for(&map, &PublicKey::from_openssh(&ed).unwrap()),
             Some("second")
         );
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("first"));
-        let (map, warnings) = client_host_map(&[ClientEntry {
-            host: "host".into(),
-            keys: vec![ec],
-        }])
-        .unwrap();
-        assert!(map.is_empty());
-        assert_eq!(warnings.len(), 1);
+        assert_eq!(
+            host_for(&map, &PublicKey::from_openssh(&ec).unwrap()),
+            Some("first")
+        );
         assert!(
             client_host_map(&[ClientEntry {
                 host: "host".into(),
@@ -229,20 +278,19 @@ mod tests {
     fn signer_discovery_is_sorted_and_skips_bad_keys() {
         let dir = tempfile::tempdir().unwrap();
         let ed = key(Algorithm::Ed25519);
-        fs::write(
-            dir.path().join("id_b"),
-            ed.to_openssh(russh::keys::ssh_key::LineEnding::LF)
-                .unwrap()
-                .as_bytes(),
-        )
-        .unwrap();
+        let other = key(Algorithm::Ed25519);
+        let hybrid = key(Algorithm::MlDsa87P384);
+        for (name, private) in [("id_c", &other), ("id_b", &ed), ("id_z", &hybrid)] {
+            private
+                .write_openssh_file(dir.path().join(name), russh::keys::ssh_key::LineEnding::LF)
+                .unwrap();
+        }
         fs::write(dir.path().join("id_a"), b"broken").unwrap();
         fs::write(dir.path().join("id_b.pub"), b"ignored").unwrap();
         fs::create_dir(dir.path().join("id_directory")).unwrap();
         fs::write(dir.path().join("other"), b"ignored").unwrap();
         let (signers, skipped) = load_signers(dir.path()).unwrap();
-        assert_eq!(signers.len(), 1);
-        assert_eq!(signers[0].public_key(), ed.public_key());
+        assert_eq!(signers, [hybrid, ed, other]);
         assert_eq!(skipped.len(), 2);
         assert!(skipped[0].contains("id_a"));
         assert!(

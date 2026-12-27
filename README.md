@@ -77,6 +77,34 @@ Each authorized client public key maps to a **host name** in the server config. 
 `byHost` bucket the server files a push under that host automatically. A host cannot
 push anywhere else. Reads are open: any authorized client may read any path.
 
+### SSH keys
+
+PDS uses ordinary OpenSSH public keys. RSA public keys use the `ssh-rsa` file label, and
+RSA signatures require SHA-2. PDS disables DSA and RSA/SHA-1 signatures.
+
+Supported SSH signature algorithms follow this preference order, highest first.
+
+1. `ssh-mldsa87-p384`
+2. `ssh-mldsa44-ed25519`
+3. `ecdsa-sha2-nistp521`
+4. `ecdsa-sha2-nistp384`
+5. `ssh-ed25519`
+6. `ecdsa-sha2-nistp256`
+7. `rsa-sha2-512`
+8. `rsa-sha2-256`
+
+Discovered `id_*` private keys use this preference order. Larger RSA keys come first,
+and filename breaks ties.
+
+`pdsd` makes all usable host key types available. When multiple host keys share a type,
+`pdsd` presents the first key in discovery order. During host key negotiation, `pds`
+offers only algorithms represented by `trustedKeys` and checks the exact presented key.
+An untrusted presented key stops the connection.
+
+Explicit client `identities` keep configuration order. `pds` tries client identities on
+the same SSH connection. Anonymous fallback uses a fresh connection under the same
+endpoint deadline.
+
 ### Anonymous (read-only) access
 
 Setting `allowAnonymous: true` on the server enables keyless read-only access via SSH

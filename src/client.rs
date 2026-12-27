@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail, ensure};
 use russh::client::{self, AuthResult, Handle};
-use russh::keys::{Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{ChannelMsg, Disconnect};
 use russh_sftp::client::{Config as SftpConfig, RawSftpSession, error::Error as SftpError};
 use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode};
@@ -181,7 +181,6 @@ impl client::Handler for HostKeyCheck {
         key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         if let PublicKeyOrCertificate::PublicKey { key, .. } = key
-            && key.algorithm() == Algorithm::Ed25519
             && keys::trusted(&self.trusted, key)
         {
             return Ok(true);
@@ -243,7 +242,7 @@ async fn dial_connection(
     let socket = Socket(stream.try_clone()?);
     let stream = AsyncTcpStream::from_std(stream)?;
     let mut cfg = client::Config::default();
-    cfg.preferred.key = Cow::Owned(vec![Algorithm::Ed25519]);
+    cfg.preferred.key = Cow::Owned(keys::host_algorithms(&trusted));
     let mut ssh = client::connect_stream(Arc::new(cfg), stream, HostKeyCheck { trusted, rejected })
         .await
         .context("SSH handshake")?;
@@ -251,7 +250,13 @@ async fn dial_connection(
     loop {
         let result = if let Some(signer) = signers.next() {
             let hash = if signer.algorithm().is_rsa() {
-                ssh.best_supported_rsa_hash().await?.flatten()
+                // Passing None to russh selects RSA/SHA-1.
+                Some(
+                    ssh.best_supported_rsa_hash()
+                        .await?
+                        .flatten()
+                        .unwrap_or(HashAlg::Sha512),
+                )
             } else {
                 None
             };
