@@ -10,7 +10,7 @@ pkgdesc="PDS SSH/SFTP file distribution, script runner, and validated uploads"
 arch=('x86_64')
 url="https://petris.dev/pds"
 license=('MIT')
-depends=('glibc' 'gcc-libs')
+depends=('glibc' 'libgcc')
 makedepends=('rust')
 # The release profile strips symbols.
 # Rust's lld cannot link ring's C objects with GCC LTO.

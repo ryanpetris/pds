@@ -26,7 +26,7 @@ packaging/arch/build-local.sh
 
 The wrapper creates `packaging/arch/pds-<ver>.tar.gz` and runs `makepkg` there.
 Extra arguments pass through to `makepkg`, including `-i` to install the package.
-The package depends on `glibc` and `gcc-libs` at runtime.
+The package depends on `glibc` and `libgcc` at runtime.
 
 The version comes from the most recent `v*` Git tag. An exact `v0.1.1` tag becomes
 `0.1.1`; later commits become `0.1.1.r<count>.g<hash>`. Without a tag, the version
